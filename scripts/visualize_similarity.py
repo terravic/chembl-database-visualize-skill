@@ -24,8 +24,39 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import math
 import os
+import sys
 from typing import Any
+
+
+def _configure_stdio() -> None:
+  for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+      try:
+        stream.reconfigure(errors="replace")
+      except Exception:
+        pass
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+  if val is None or isinstance(val, bool):
+    return default
+  try:
+    f = float(val)
+    return f if math.isfinite(f) else default
+  except (ValueError, TypeError):
+    return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+  if val is None or isinstance(val, bool):
+    return default
+  try:
+    f = float(val)
+    return int(round(f)) if math.isfinite(f) else default
+  except (ValueError, TypeError):
+    return default
 
 
 def _heatmap_style(norm_val: float, palette: str = "teal") -> str:
@@ -46,35 +77,37 @@ def _heatmap_style(norm_val: float, palette: str = "teal") -> str:
 
 def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
   """Render high-contrast similarity heatmap matrix and flat Bento analog grid."""
-  molecules = similarity_data.get("molecules", [])
+  molecules = [m for m in ((similarity_data or {}).get("molecules") or []) if isinstance(m, dict)]
   total_count = len(molecules)
 
   cards = []
   heatmap_rows = []
+  max_observed_mwt = 800.0
 
   for idx, mol in enumerate(molecules):
-    cid = mol.get("molecule_chembl_id") or f"ANALOG_{idx+1}"
-    name = mol.get("pref_name") or "Unspecified Analog"
-    sim = float(mol.get("similarity") or 0.0)
+    cid = str(mol.get("molecule_chembl_id") or f"ANALOG_{idx+1}")
+    name = str(mol.get("pref_name") or "Unspecified Analog")
+    sim = _safe_float(mol.get("similarity"), 0.0)
     sim_pct = f"{sim:.1f}%" if sim > 0 else "N/A"
 
     structures = mol.get("molecule_structures") or {}
-    smiles = structures.get("canonical_smiles") or ""
-    inchi_key = structures.get("standard_inchi_key") or ""
+    smiles = str(structures.get("canonical_smiles") or "")
+    inchi_key = str(structures.get("standard_inchi_key") or "")
 
     props = mol.get("molecule_properties") or {}
-    mwt = float(props.get("full_mwt") or 0.0)
-    alogp = float(props.get("alogp") or 0.0)
-    psa = float(props.get("psa") or 0.0)
-    hbd = int(props.get("hbd") or 0)
-    hba = int(props.get("hba") or 0)
+    mwt = _safe_float(props.get("full_mwt"), 0.0)
+    max_observed_mwt = max(max_observed_mwt, mwt)
+    alogp = _safe_float(props.get("alogp"), 0.0)
+    psa = _safe_float(props.get("psa"), 0.0)
+    hbd = _safe_int(props.get("hbd"), 0)
+    hba = _safe_int(props.get("hba"), 0)
     max_phase = mol.get("max_phase")
     phase_str = f"Phase {max_phase}" if max_phase is not None else "Preclinical"
 
     # Palette bar colors: Functional Emerald (#059669), Vibrant Teal (#0D9488), Energetic Amber (#D97706)
     if sim >= 90.0:
       bar_color = "#059669"
-    elif sim >= 84.0:
+    elif sim >= 85.0:
       bar_color = "#0D9488"
     else:
       bar_color = "#D97706"
@@ -147,6 +180,8 @@ def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
       else '<tr><td colspan="7" class="empty-table-cell">No analog records available</td></tr>'
   )
 
+  max_mwt_slider = max(800, int(math.ceil(max_observed_mwt / 50.0) * 50))
+
   gallery_html = f"""
 <section class="bento-panel" id="similarity-section">
   <div class="bento-header">
@@ -157,13 +192,13 @@ def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
     <div class="filter-controls-bar">
       <div class="slider-group">
         <label for="similarity-filter" class="slider-label">Min Similarity</label>
-        <input type="range" id="similarity-filter" min="50" max="100" value="70" step="1" oninput="updateAnalogFilters()" class="range-slider"/>
-        <span id="similarity-filter-val" class="mono-slider-val">70%</span>
+        <input type="range" id="similarity-filter" min="0" max="100" value="0" step="1" oninput="updateAnalogFilters()" class="range-slider"/>
+        <span id="similarity-filter-val" class="mono-slider-val">0%</span>
       </div>
       <div class="slider-group">
         <label for="mwt-filter" class="slider-label">Max MW</label>
-        <input type="range" id="mwt-filter" min="100" max="800" value="800" step="25" oninput="updateAnalogFilters()" class="range-slider"/>
-        <span id="mwt-filter-val" class="mono-slider-val">800 Da</span>
+        <input type="range" id="mwt-filter" min="100" max="{max_mwt_slider}" value="{max_mwt_slider}" step="25" oninput="updateAnalogFilters()" class="range-slider"/>
+        <span id="mwt-filter-val" class="mono-slider-val">{max_mwt_slider} Da</span>
       </div>
       <button type="button" onclick="resetAnalogFilters()" class="btn-control">Reset</button>
     </div>
@@ -208,13 +243,24 @@ def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
 
 
 def main() -> None:
+  _configure_stdio()
   parser = argparse.ArgumentParser(description="Generate chemical similarity gallery.")
   parser.add_argument("--similarity_json", type=str, required=True, help="Path to similarity JSON")
   parser.add_argument("--output_html", type=str, required=True, help="Path to output HTML")
   args = parser.parse_args()
 
-  with open(args.similarity_json, "r", encoding="utf-8") as f:
-    data = json.load(f)
+  if not args.similarity_json.strip() or not os.path.isfile(args.similarity_json):
+    parser.error(f"--similarity_json file not found: {args.similarity_json!r}")
+  if not args.output_html.strip():
+    parser.error("--output_html must be non-empty")
+
+  try:
+    with open(args.similarity_json, "r", encoding="utf-8") as f:
+      data = json.load(f)
+  except json.JSONDecodeError as e:
+    parser.error(f"--similarity_json is not valid JSON: {e}")
+  if not isinstance(data, dict):
+    parser.error(f"--similarity_json must contain a JSON object, got {type(data).__name__}")
 
   gallery = render_similarity_gallery(data)
   out_dir = os.path.dirname(args.output_html)

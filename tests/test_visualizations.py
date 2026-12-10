@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,27 +73,117 @@ class TestVisualizations(unittest.TestCase):
     self.assertIn("Ro5 Boundary", svg)
 
   def test_pic50_calculation(self):
-    """Verify pIC50 mathematical calculation and edge cases."""
+    """Verify pIC50 mathematical calculation and edge cases including NaN/Inf."""
     self.assertEqual(visualize_bioactivity.calculate_pic50(1.0), 9.0)
     self.assertEqual(visualize_bioactivity.calculate_pic50(10.0), 8.0)
     self.assertEqual(visualize_bioactivity.calculate_pic50(100.0), 7.0)
     self.assertEqual(visualize_bioactivity.calculate_pic50(1000.0), 6.0)
     self.assertIsNone(visualize_bioactivity.calculate_pic50(0.0))
     self.assertIsNone(visualize_bioactivity.calculate_pic50(-5.0))
+    self.assertIsNone(visualize_bioactivity.calculate_pic50(float("nan")))
+    self.assertIsNone(visualize_bioactivity.calculate_pic50(float("inf")))
     self.assertIsNone(visualize_bioactivity.calculate_pic50(None))
 
   def test_bioactivity_processing(self):
-    """Verify bioactivity binning and statistics."""
+    """Verify bioactivity binning, unit handling, negative/zero rejection, and NaN safety."""
     acts = [
         {"standard_value": "10.0", "standard_units": "nM", "standard_type": "IC50"},
-        {"standard_value": "500.0", "standard_units": "nM", "standard_type": "IC50"},
+        {"standard_value": "0.5", "standard_units": "\u03bcM", "standard_type": "IC50"},  # 500 nM
         {"standard_value": "20000.0", "standard_units": "nM", "standard_type": "IC50"},
+        {"standard_value": "2.0", "standard_units": "m", "standard_type": "IC50"},        # meters -> Unclassified
+        {"standard_value": "50.0", "standard_units": "", "standard_type": "IC50"},        # unitless -> Unclassified
+        {"standard_value": "-10.0", "standard_units": "nM", "standard_type": "IC50"},     # <=0 -> Unclassified
+        {"standard_value": "0.0", "standard_units": "nM", "standard_type": "IC50"},       # <=0 -> Unclassified
+        {"normalized_value_nM": "50.0", "standard_type": "IC50"},                         # string-typed normalized
+        {"standard_value": "NaN", "standard_units": "nM", "standard_type": "IC50"},
     ]
     res = visualize_bioactivity.process_activities(acts)
-    self.assertEqual(res["stats"]["count"], 3)
-    self.assertEqual(res["potency_counts"]["high"], 1)
+    self.assertEqual(res["stats"]["count"], 4)
+    self.assertEqual(res["potency_counts"]["high"], 2)
     self.assertEqual(res["potency_counts"]["moderate"], 1)
     self.assertEqual(res["potency_counts"]["weak"], 1)
+    # Histogram must not crash on NaN / Inf passed directly
+    svg = visualize_bioactivity.generate_histogram_svg([float("nan"), float("inf"), 7.5])
+    self.assertIn("<svg", svg)
+
+  def test_live_chembl_v34_field_shapes(self):
+    """Verify string max_phase='4.0', max_phase=0, None molecule_properties, and float-string hbd."""
+    metrics = visualize_compound.evaluate_lipinski({
+        "full_mwt": "180.16",
+        "alogp": "1.31",
+        "hbd": "1.0",
+        "hba": "3.0",
+        "rtb": "N/A",
+        "psa": "63.6",
+    })
+    self.assertEqual(metrics["hbd"], 1)
+    self.assertEqual(metrics["hba"], 3)
+    self.assertEqual(metrics["rtb"], 0)
+
+    # Biologic with molecule_properties=None
+    card = visualize_compound.render_compound_card({
+        "molecule_chembl_id": "CHEMBL1201585",
+        "pref_name": "TRASTUZUMAB",
+        "max_phase": "4.0",
+        "molecule_properties": None,
+        "molecule_structures": None,
+    })
+    self.assertIn("TRASTUZUMAB", card)
+    self.assertIn("Phase 4", card)
+    # Must NOT load Aspirin 2D SVG for non-CHEMBL25 compound
+    self.assertIn("2D Structure Preview Unavailable", card)
+
+    # render_clinical_tracker handles string max_phase='4.0' and max_phase=0 (Preclinical)
+    tracker_str = generate_dashboard.render_clinical_tracker({"max_phase": "4.0"}, None)
+    self.assertIn("Phase 4", tracker_str)
+    tracker_zero = generate_dashboard.render_clinical_tracker({"max_phase": 0}, None)
+    self.assertIn("Phase 0", tracker_zero)
+
+  def test_xss_and_script_escaping(self):
+    """Verify untrusted SDF, SVG, first_approval, and molecule IDs cannot break out or inject script."""
+    malicious_mol = {
+        "molecule_chembl_id": "CHEMBL999<img src=x onerror=alert(1)>",
+        "pref_name": "TEST<script>alert(1)</script>",
+        "max_phase": 4,
+        "first_approval": "1999<script>alert(2)</script>",
+        "molecule_properties": {"full_mwt": 200.0},
+    }
+    malicious_sdf = "TEST\n  RDKit 3D\n\n  1  0  0  0  0  0  0  0  0  0999 V2000\n    0.0000    0.0000    0.0000 <X> 0  0\nM  END\n</script><script>alert(3)</script><!--"
+    malicious_svg = '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(4)"><script>alert(5)</script><a xlink:href="javascript:alert(6)"><circle cx="5" cy="5" r="5"/></a></svg>'
+
+    dash = generate_dashboard.build_full_dashboard(
+        title="XSS Test",
+        compound_data=malicious_mol,
+        sdf_content=malicious_sdf,
+        svg_content=malicious_svg,
+    )
+    self.assertNotIn("<script>alert(1)</script>", dash)
+    self.assertNotIn("<script>alert(2)</script>", dash)
+    self.assertNotIn("<script>alert(3)</script>", dash)
+    self.assertNotIn("onload=\"alert(4)\"", dash)
+    self.assertNotIn("<script>alert(5)</script>", dash)
+    self.assertNotIn("javascript:alert(6)", dash)
+    # Exactly one executable inline script tag should exist
+    exec_scripts = re.findall(r"<script>(.*?)</script>", dash, re.S)
+    self.assertEqual(len(exec_scripts), 1)
+
+  def test_similarity_gallery_tier_and_heavy_mwt_slider(self):
+    """Verify 84.7% uses Amber (<85%) and MW > 800 Da expands slider max dynamically."""
+    sim_data = {
+        "molecules": [
+            {
+                "molecule_chembl_id": "CHEMBL_HEAVY",
+                "pref_name": "MACROCYCLE",
+                "similarity": "84.7",
+                "molecule_structures": {"canonical_smiles": "CCCCCCCC"},
+                "molecule_properties": {"full_mwt": "1150.5", "alogp": "4.2", "hbd": "2.0", "hba": "6.0"},
+            }
+        ]
+    }
+    html_out = visualize_similarity.render_similarity_gallery(sim_data)
+    self.assertIn("color:#D97706", html_out)  # <85% is Amber, not Teal
+    self.assertIn('max="1200" value="1200"', html_out)
+    self.assertIn('id="similarity-filter" min="0" max="100" value="0"', html_out)
 
   def test_similarity_gallery(self):
     """Verify similarity gallery and heatmap rendering."""
@@ -198,13 +289,30 @@ class TestVisualizations(unittest.TestCase):
       self.assertTrue(expected_data in dashboard, f"Missing expected data in dashboard: {expected_data}")
 
   def test_javascript_syntax_and_runtime_execution(self):
-    """Verify embedded JS has zero syntax errors and all interactive functions execute properly."""
-    root_dir = os.path.join(os.path.dirname(__file__), "..")
-    dashboard_path = os.path.join(root_dir, "dashboard.html")
-    self.assertTrue(os.path.exists(dashboard_path), "dashboard.html must exist in workspace root")
+    """Compile a fresh dashboard and verify embedded JS syntax, security, and runtime behavior."""
+    if shutil.which("node") is None:
+      self.skipTest("node is not installed in this environment")
 
-    with open(dashboard_path, "r", encoding="utf-8") as f:
-      html_content = f.read()
+    root_dir = os.path.join(os.path.dirname(__file__), "..")
+    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.json"), "r", encoding="utf-8") as f:
+      compound_data = json.load(f)
+    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.sdf"), "r", encoding="utf-8") as f:
+      sdf_content = f.read()
+    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.svg"), "r", encoding="utf-8") as f:
+      svg_content = f.read()
+    with open(os.path.join(root_dir, "sample_data", "egfr_activities.json"), "r", encoding="utf-8") as f:
+      activity_data = json.load(f)
+    with open(os.path.join(root_dir, "sample_data", "similarity_aspirin.json"), "r", encoding="utf-8") as f:
+      similarity_data = json.load(f)
+
+    html_content = generate_dashboard.build_full_dashboard(
+        title="ASPIRIN (CHEMBL25) - Profile & Analytics",
+        compound_data=compound_data,
+        sdf_content=sdf_content,
+        svg_content=svg_content,
+        activity_data=activity_data,
+        similarity_data=similarity_data,
+    )
 
     scripts = re.findall(r"<script>(.*?)</script>", html_content, re.S)
     self.assertEqual(len(scripts), 1, "Expected exactly 1 inline executable <script> block")
@@ -402,7 +510,7 @@ class TestVisualizations(unittest.TestCase):
     const nodeCircles = (netHtml.match(/<circle/g) || []).length;
     assert.strictEqual(nodeCircles, 5, 'Node map must render 5 compound nodes');
 
-    // Test Node Map Zoom In, Zoom Out, Reset View
+    // Test Node Map Zoom In, Zoom Out, Reset View, and initAngle===0 non-collision
     zoomNetwork(1.25);
     assert.strictEqual(elements['physics-viewport'].getAttribute('data-zoom'), '1.25');
     assert(elements['physics-viewport'].innerHTML.includes('scale(1.250)'));
@@ -410,8 +518,59 @@ class TestVisualizations(unittest.TestCase):
     assert.strictEqual(elements['physics-viewport'].getAttribute('data-zoom'), '1');
     resetPhysicsPositions();
     assert.strictEqual(elements['physics-viewport'].getAttribute('data-zoom'), '1');
+    // Analog #0 (initAngle === 0) must stay distinct from Analog #1
+    assert.notStrictEqual(
+      nodes[1].x.toFixed(2) + ',' + nodes[1].y.toFixed(2),
+      nodes[2].x.toFixed(2) + ',' + nodes[2].y.toFixed(2),
+      'Analog #0 must not collide onto Analog #1 after resetPhysicsPositions()'
+    );
 
-    // Verify 4: 2D Structure, Radar, and Histogram Zoom In / Zoom Out / Reset View
+    // Pause must cancel animation frame loop cleanly without busy-looping
+    togglePhysicsSimulation();
+    assert.strictEqual(physicsRunning, false);
+    assert.strictEqual(physicsAnimId, null);
+    togglePhysicsSimulation();
+    assert.strictEqual(physicsRunning, true);
+
+    // Verify 4: V3000 SDF parser works natively and empty SDF does NOT fabricate Aspirin
+    const v3000 = [
+      'TEST_V3000', '', '',
+      '  0  0  0     0  0            999 V3000',
+      'M  V30 BEGIN CTAB',
+      'M  V30 COUNTS 2 1 0 0 0',
+      'M  V30 BEGIN ATOM',
+      'M  V30 1 C 0.0 0.0 0.0 0',
+      'M  V30 2 O 1.2 0.0 0.0 0',
+      'M  V30 END ATOM',
+      'M  V30 BEGIN BOND',
+      'M  V30 1 2 1 2',
+      'M  V30 END BOND',
+      'M  V30 END CTAB',
+      'M  END'
+    ].join('\\n');
+    const parsedV3000 = parseSdfAtomsAndBonds(v3000);
+    assert.strictEqual(parsedV3000.atoms.length, 2, 'V3000 SDF must parse 2 atoms');
+    assert.strictEqual(parsedV3000.bonds.length, 1, 'V3000 SDF must parse 1 bond');
+
+    // Empty SDF must render unavailable state instead of Aspirin fallback
+    elements['sdf-data'].textContent = '';
+    init3DViewer();
+    assert.strictEqual(elements['mol-3d-viewer'].getAttribute('data-has-3d'), 'false');
+    assert(elements['mol-3d-viewer'].innerHTML.includes('3D conformer coordinates unavailable'));
+
+    // Empty similarities must NOT fabricate SALICYLIC ACID / CHEMBL25
+    elements['dashboard-data'].textContent = JSON.stringify({{ molecule: {{ molecule_chembl_id: 'CHEMBL941', pref_name: 'IMATINIB' }}, similarities: [] }});
+    initPhysicsNetwork();
+    assert(!elements['physics-viewport'].innerHTML.includes('CHEMBL26'), 'Must not fabricate Aspirin analogs');
+    assert(elements['physics-viewport'].innerHTML.includes('CHEMBL941'));
+
+    // Untrusted node ID must be XML-escaped in SVG innerHTML
+    elements['dashboard-data'].textContent = JSON.stringify({{ molecule: {{ molecule_chembl_id: 'ID<img onerror=x>', pref_name: 'X' }}, similarities: [] }});
+    initPhysicsNetwork();
+    assert(!elements['physics-viewport'].innerHTML.includes('<img'), 'Untrusted node ID must be escaped');
+    assert(elements['physics-viewport'].innerHTML.includes('&lt;img'));
+
+    // Verify 5: 2D Structure, Radar, and Histogram Zoom In / Zoom Out / Reset View
     for (const target of ['chem2d', 'radar', 'hist']) {{
       const cid = viewContainers[target];
       zoomView(target, 1.25);

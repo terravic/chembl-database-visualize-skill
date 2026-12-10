@@ -15,15 +15,18 @@
         "disclaimer": { "type": "string" }
       }
     },
+    "query_context": {
+      "type": "object"
+    },
     "molecule": {
-      "type": "object",
+      "type": ["object", "null"],
       "properties": {
         "molecule_chembl_id": { "type": "string" },
         "pref_name": { "type": ["string", "null"] },
-        "synonyms": { "type": "array", "items": { "type": "string" } },
-        "molecule_type": { "type": "string" },
-        "max_phase": { "type": ["integer", "null"] },
-        "first_approval": { "type": ["integer", "null"] },
+        "synonyms": { "type": "array" },
+        "molecule_type": { "type": ["string", "null"] },
+        "max_phase": { "type": ["integer", "number", "string", "null"] },
+        "first_approval": { "type": ["integer", "string", "null"] },
         "structure": { "type": "object" },
         "properties": { "type": "object" }
       }

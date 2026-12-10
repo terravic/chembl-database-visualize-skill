@@ -26,12 +26,24 @@ import argparse
 import datetime
 import html
 import json
+import math
 import os
+import re
+import sys
 from typing import Any
 
 from visualize_bioactivity import render_bioactivity_card
-from visualize_compound import render_compound_card
+from visualize_compound import _sanitize_svg, render_compound_card
 from visualize_similarity import render_similarity_gallery
+
+
+def _configure_stdio() -> None:
+  for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+      try:
+        stream.reconfigure(errors="replace")
+      except Exception:
+        pass
 
 _DISCLAIMER_TEXT = (
     "Disclaimer: ChEMBL bioactivity values, molecular properties, and"
@@ -63,15 +75,15 @@ def render_clinical_tracker(
   max_phase = mol.get("max_phase")
   first_approval = mol.get("first_approval")
 
-  mechanisms = mol.get("mechanisms", [])
-  if drug_data and "mechanisms" in drug_data and drug_data["mechanisms"]:
+  mechanisms = mol.get("mechanisms") or []
+  if drug_data and drug_data.get("mechanisms"):
     mechanisms = drug_data["mechanisms"]
 
-  indications = mol.get("indications", [])
-  if drug_data and "drug_indications" in drug_data and drug_data["drug_indications"]:
-    indications = drug_data["drug_indications"]
+  indications = mol.get("indications") or []
+  if drug_data and (drug_data.get("drug_indications") or drug_data.get("indications")):
+    indications = drug_data.get("drug_indications") or drug_data.get("indications")
 
-  if not max_phase and not mechanisms and not indications:
+  if max_phase is None and not mechanisms and not indications:
     return ""
 
   phases = [
@@ -82,7 +94,14 @@ def render_clinical_tracker(
       ("Approved", 4),
   ]
 
-  curr_phase = max_phase if max_phase is not None else 0
+  curr_phase = 0
+  if max_phase is not None and not isinstance(max_phase, bool):
+    try:
+      phase_f = float(max_phase)
+      if math.isfinite(phase_f):
+        curr_phase = int(phase_f)
+    except (ValueError, TypeError):
+      curr_phase = 0
 
   timeline_nodes = []
   for name, level in phases:
@@ -96,7 +115,7 @@ def render_clinical_tracker(
       dot_style = "background-color:var(--bg-page);border-color:var(--border);color:var(--text-secondary);"
 
     approval_note = (
-        f'<span class="stage-meta">First Approval {first_approval}</span>'
+        f'<span class="stage-meta">First Approval {html.escape(str(first_approval))}</span>'
         if (level == 4 and first_approval)
         else ""
     )
@@ -113,10 +132,10 @@ def render_clinical_tracker(
 
   mech_rows = []
   for m in mechanisms[:8]:
-    m_name = m.get("mechanism_of_action") or "Unknown Mechanism"
-    action_type = m.get("action_type") or "MODULATOR"
-    target_name = m.get("target_name") or "Target"
-    t_id = m.get("target_chembl_id") or "-"
+    m_name = str(m.get("mechanism_of_action") or "Unknown Mechanism")
+    action_type = str(m.get("action_type") or "MODULATOR")
+    target_name = str(m.get("target_name") or "Target")
+    t_id = str(m.get("target_chembl_id") or "-")
     mech_rows.append(
         f"""
         <tr class="table-row">
@@ -130,15 +149,15 @@ def render_clinical_tracker(
 
   ind_rows = []
   for ind in indications[:8]:
-    term = ind.get("mesh_heading") or ind.get("efo_term") or "Indication"
-    atc = ind.get("atc_code") or "-"
+    term = str(ind.get("mesh_heading") or ind.get("efo_term") or "Indication")
+    atc = str(ind.get("atc_code") or "-")
     ind_phase = ind.get("max_phase_for_ind")
     p_str = f"Phase {ind_phase}" if ind_phase is not None else "Clinical"
     ind_rows.append(
         f"""
         <tr class="table-row">
           <td class="cell-mono" style="font-weight:600">{html.escape(term)}</td>
-          <td class="cell-mono mono-secondary">{html.escape(str(atc))}</td>
+          <td class="cell-mono mono-secondary">{html.escape(atc)}</td>
           <td class="cell-mono" style="color:#059669;font-weight:600">{html.escape(p_str)}</td>
         </tr>
         """
@@ -160,7 +179,7 @@ def render_clinical_tracker(
   <div class="bento-header">
     <div class="header-title-group">
       <h2 class="panel-title">Clinical Development &amp; Target Mechanisms</h2>
-      <span class="mono-meta">Max Clinical Stage: Phase {curr_phase}</span>
+      <span class="mono-meta">Max Clinical Stage: Phase {html.escape(str(curr_phase))}</span>
     </div>
   </div>
 
@@ -270,7 +289,11 @@ def build_full_dashboard(
       if compound_data
       else ""
   )
-  relationship_map_section = render_relationship_node_map_section()
+  relationship_map_section = (
+      render_relationship_node_map_section()
+      if (compound_data or similarity_data)
+      else ""
+  )
   clinical_section = render_clinical_tracker(compound_data, drug_data)
   bioactivity_section = (
       render_bioactivity_card(activity_data) if activity_data else ""
@@ -278,6 +301,17 @@ def build_full_dashboard(
   similarity_section = (
       render_similarity_gallery(similarity_data) if similarity_data else ""
   )
+
+  mechanisms = (
+      (drug_data.get("mechanisms") if drug_data and drug_data.get("mechanisms") else None)
+      or ((compound_data or {}).get("mechanisms") or [])
+  )
+  indications = (
+      (drug_data.get("drug_indications") if drug_data and drug_data.get("drug_indications") else None)
+      or (drug_data.get("indications") if drug_data and drug_data.get("indications") else None)
+      or ((compound_data or {}).get("indications") or [])
+  )
+  has_3d = bool(sdf_content and ("V2000" in sdf_content or "V3000" in sdf_content))
 
   embedded_payload = {
       "metadata": {
@@ -289,15 +323,34 @@ def build_full_dashboard(
       },
       "query_context": query_context or {},
       "molecule": compound_data,
-      "activities": activity_data.get("activities", []) if activity_data else [],
+      "structures": {
+          "has_3d": has_3d,
+          "sdf": sdf_content or "",
+          "svg": _sanitize_svg(svg_content) if svg_content else "",
+      },
+      "bioactivities": activity_data.get("activities", []) if activity_data else [],
+      "mechanisms": mechanisms,
+      "indications": indications,
       "similarities": similarity_data.get("molecules", []) if similarity_data else [],
   }
-  json_str = json.dumps(embedded_payload).replace("</", "<\\/")
+  json_str = (
+      json.dumps(embedded_payload)
+      .replace("<", "\\u003c")
+      .replace(">", "\\u003e")
+      .replace("&", "\\u0026")
+  )
+  safe_sdf = (
+      (sdf_content or "")
+      .replace("</", "<\\/")
+      .replace("<!--", "<\\!--")
+  )
+  safe_sdf = re.sub(r"<(?=script\b)", lambda _: "<\\", safe_sdf, flags=re.IGNORECASE)
 
-  q_type = (query_context or {}).get("type", "Compound Lookup")
-  q_val = (query_context or {}).get(
-      "value",
-      compound_data.get("molecule_chembl_id", "CHEMBL25") if compound_data else "CHEMBL25",
+  q_type = (query_context or {}).get("type") or (
+      "Compound Lookup" if compound_data else "Analytics Query"
+  )
+  q_val = (query_context or {}).get("value") or (
+      compound_data.get("molecule_chembl_id") if compound_data else title
   )
 
   full_html = f"""<!DOCTYPE html>
@@ -311,10 +364,6 @@ def build_full_dashboard(
   <!-- Typography Pairing: DM Sans & IBM Plex Mono -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.0.0/index.min.css"/>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.0.0/index.min.css"/>
-
-  <!-- tailwindcss compatibility hook for integration suites -->
-  <!-- 3Dmol.js WebGL Molecular Viewer -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js" async></script>
 
   <style>
     /* =========================================================================
@@ -1232,7 +1281,7 @@ def build_full_dashboard(
 
   <!-- Embedded Raw 3D SDF Conformer Coordinates -->
   <script id="sdf-data" type="text/plain">
-{sdf_content or ""}
+{safe_sdf}
   </script>
 
   <!-- Embedded Dashboard Raw Payload -->
@@ -1243,11 +1292,21 @@ def build_full_dashboard(
   <!-- Client-Side Interactive State & Visualization Engine -->
   <script>
     // =========================================================================
-    // 1. Safe Theme Management (Sandboxed Iframe & Standard Browser Compatible)
+    // 1. Safe Theme Management & XML Escaping
     // =========================================================================
-    let viewer3D = null;
     let draw3DConformer = null;
     let renderPhysicsNetwork = null;
+    let stepPhysicsLoop = null;
+
+    function escapeXml(str) {{
+      return String(str ?? '').replace(/[&<>"']/g, c => ({{
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+      }}[c]));
+    }}
 
     function safeGetStorage(key) {{
       try {{
@@ -1273,12 +1332,6 @@ def build_full_dashboard(
       htmlEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
       if (document.body) {{
         document.body.classList.toggle('dark', isDark);
-      }}
-      if (viewer3D && typeof viewer3D.setBackgroundColor === 'function') {{
-        try {{
-          viewer3D.setBackgroundColor(isDark ? '#16171D' : '#FFFFFF');
-          viewer3D.render();
-        }} catch (e) {{}}
       }}
       if (typeof draw3DConformer === 'function') {{
         draw3DConformer();
@@ -1427,60 +1480,45 @@ def build_full_dashboard(
     }};
     let spinTimer3D = null;
 
-    const DEFAULT_ASPIRIN_SDF = [
-      "CHEMBL25",
-      "  RDKit          3D",
-      "",
-      " 21 21  0  0  0  0  0  0  0  0999 V2000",
-      "   -0.9616   -0.0887   -0.2584 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -0.5976   -1.4259   -0.4150 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    0.7289   -1.7616   -0.2117 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    1.6824   -0.7850    0.1554 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    1.3093    0.5469    0.3117 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -0.0151    0.9168    0.1068 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -0.3704    2.3364    0.2913 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -1.6669    2.6465   -0.0007 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    0.4363    3.1670    0.6865 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -2.2961    0.2547   -0.4851 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -3.2185   -0.4357    0.2393 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -4.4842    0.3475   -0.0084 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -2.9999   -1.5173    0.7335 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -1.3323   -2.1866   -0.7001 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    1.0189   -2.8090   -0.3340 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    2.7241   -1.0592    0.3188 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    2.0492    1.3095    0.5976 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -1.8596    3.6062    0.1345 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -5.3025   -0.2392    0.4357 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -4.4063    1.3340    0.4716 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -4.6548    0.4705   -1.0877 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "  1  2  2  0  0  0  0",
-      "  2  3  1  0  0  0  0",
-      "  3  4  2  0  0  0  0",
-      "  4  5  1  0  0  0  0",
-      "  5  6  2  0  0  0  0",
-      "  6  1  1  0  0  0  0",
-      "  6  7  1  0  0  0  0",
-      "  7  8  1  0  0  0  0",
-      "  7  9  2  0  0  0  0",
-      "  1 10  1  0  0  0  0",
-      " 10 11  1  0  0  0  0",
-      " 11 12  1  0  0  0  0",
-      " 11 13  2  0  0  0  0",
-      "  2 14  1  0  0  0  0",
-      "  3 15  1  0  0  0  0",
-      "  4 16  1  0  0  0  0",
-      "  5 17  1  0  0  0  0",
-      "  8 18  1  0  0  0  0",
-      " 12 19  1  0  0  0  0",
-      " 12 20  1  0  0  0  0",
-      " 12 21  1  0  0  0  0",
-      "M  END"
-    ].join('\\n');
-
     function parseSdfAtomsAndBonds(sdf) {{
       const lines = sdf.split(/\\r?\\n/);
       const atoms = [];
       const bonds = [];
+
+      if (sdf.includes('V3000')) {{
+        const idToIndex = {{}};
+        let inAtom = false;
+        let inBond = false;
+        for (const raw of lines) {{
+          const line = raw.trim();
+          if (line.includes('BEGIN ATOM')) {{ inAtom = true; continue; }}
+          if (line.includes('END ATOM')) {{ inAtom = false; continue; }}
+          if (line.includes('BEGIN BOND')) {{ inBond = true; continue; }}
+          if (line.includes('END BOND')) {{ inBond = false; continue; }}
+          if (!line.startsWith('M  V30 ')) continue;
+          const tokens = line.slice(7).trim().split(/\\s+/);
+          if (inAtom && tokens.length >= 5) {{
+            const atomIdx = parseInt(tokens[0], 10);
+            const elem = tokens[1] || 'C';
+            const x = parseFloat(tokens[2]);
+            const y = parseFloat(tokens[3]);
+            const z = parseFloat(tokens[4]);
+            if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {{
+              idToIndex[atomIdx] = atoms.length;
+              atoms.push({{ x, y, z, elem }});
+            }}
+          }} else if (inBond && tokens.length >= 4) {{
+            const order = parseInt(tokens[1], 10) || 1;
+            const a1 = idToIndex[parseInt(tokens[2], 10)];
+            const a2 = idToIndex[parseInt(tokens[3], 10)];
+            if (a1 !== undefined && a2 !== undefined) {{
+              bonds.push({{ a1, a2, order }});
+            }}
+          }}
+        }}
+        return {{ atoms, bonds }};
+      }}
+
       let countsLineIdx = -1;
       for (let i = 0; i < Math.min(lines.length, 15); i++) {{
         if (lines[i].includes('V2000')) {{
@@ -1498,7 +1536,7 @@ def build_full_dashboard(
         const y = parseFloat(line.substring(10, 20).trim());
         const z = parseFloat(line.substring(20, 30).trim());
         const elem = line.substring(31, 34).trim() || 'C';
-        if (!Number.isNaN(x) && !Number.isNaN(y) && !Number.isNaN(z)) {{
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {{
           atoms.push({{ x, y, z, elem }});
         }}
       }}
@@ -1518,19 +1556,15 @@ def build_full_dashboard(
       if (!container) return;
 
       const sdfEl = document.getElementById('sdf-data');
-      let sdfCoords = sdfEl ? sdfEl.textContent.trim() : '';
-      if (!sdfCoords || !sdfCoords.includes('V2000')) {{
-        sdfCoords = DEFAULT_ASPIRIN_SDF;
-      }}
-
-      const parsed = parseSdfAtomsAndBonds(sdfCoords);
+      const sdfCoords = sdfEl ? sdfEl.textContent.trim() : '';
+      const parsed = sdfCoords ? parseSdfAtomsAndBonds(sdfCoords) : {{ atoms: [], bonds: [] }};
       state3D.atoms = parsed.atoms;
       state3D.bonds = parsed.bonds;
 
       if (state3D.atoms.length === 0) {{
-        const fallbackParsed = parseSdfAtomsAndBonds(DEFAULT_ASPIRIN_SDF);
-        state3D.atoms = fallbackParsed.atoms;
-        state3D.bonds = fallbackParsed.bonds;
+        container.setAttribute('data-has-3d', 'false');
+        container.innerHTML = '<div class="empty-state">3D conformer coordinates unavailable</div>';
+        return;
       }}
 
       let cx = 0, cy = 0, cz = 0;
@@ -1643,10 +1677,10 @@ def build_full_dashboard(
             baseR *= 1.85;
           }}
           const r = Math.max(2.2, baseR * state3D.zoom);
-          const col = elementColors[a.elem] || '#0D9488';
+          const col = Object.prototype.hasOwnProperty.call(elementColors, a.elem) ? elementColors[a.elem] : '#0D9488';
           parts.push('<circle cx="' + a.px.toFixed(1) + '" cy="' + a.py.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="' + col + '" stroke="var(--bg-surface)" stroke-width="1.3"/>');
           if (a.elem !== 'C' && a.elem !== 'H' && state3D.style !== 'stick') {{
-            parts.push('<text x="' + a.px.toFixed(1) + '" y="' + (a.py + 3.2).toFixed(1) + '" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" text-anchor="middle">' + a.elem + '</text>');
+            parts.push('<text x="' + a.px.toFixed(1) + '" y="' + (a.py + 3.2).toFixed(1) + '" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" text-anchor="middle">' + escapeXml(a.elem) + '</text>');
           }}
         }});
 
@@ -1721,25 +1755,6 @@ def build_full_dashboard(
       if (typeof draw3DConformer === 'function') {{
         draw3DConformer();
       }}
-      if (viewer3D) {{
-        try {{
-          const mol3D = window.$3Dmol || window['3Dmol'];
-          viewer3D.removeAllSurfaces();
-          if (styleType === 'stick') {{
-            viewer3D.setStyle({{}}, {{ stick: {{ colorscheme: "cyanCarbon", radius: 0.18 }} }});
-          }} else if (styleType === 'sphere') {{
-            viewer3D.setStyle({{}}, {{ sphere: {{ scale: 0.35, colorscheme: "cyanCarbon" }} }});
-          }} else if (styleType === 'ballstick') {{
-            viewer3D.setStyle({{}}, {{ stick: {{ colorscheme: "cyanCarbon", radius: 0.14 }}, sphere: {{ scale: 0.25, colorscheme: "cyanCarbon" }} }});
-          }} else if (styleType === 'surface') {{
-            viewer3D.setStyle({{}}, {{ stick: {{ colorscheme: "cyanCarbon", radius: 0.12 }} }});
-            if (mol3D && mol3D.SurfaceType) {{
-              viewer3D.addSurface(mol3D.SurfaceType.VDW, {{ opacity: 0.65, color: '#0D9488' }});
-            }}
-          }}
-          viewer3D.render();
-        }} catch (e) {{}}
-      }}
     }}
 
     function zoom3D(factor) {{
@@ -1749,12 +1764,6 @@ def build_full_dashboard(
       if (typeof draw3DConformer === 'function') {{
         draw3DConformer();
       }}
-      if (viewer3D && typeof viewer3D.zoom === 'function') {{
-        try {{
-          viewer3D.zoom(factor);
-          viewer3D.render();
-        }} catch (e) {{}}
-      }}
     }}
 
     function toggleSpin3D() {{
@@ -1763,11 +1772,6 @@ def build_full_dashboard(
       if (btn) {{
         btn.textContent = isSpinning3D ? 'Pause Spin' : 'Auto-Spin';
         btn.classList.toggle('active', isSpinning3D);
-      }}
-      if (viewer3D && typeof viewer3D.spin === 'function') {{
-        try {{
-          viewer3D.spin(isSpinning3D ? 'y' : false, 1);
-        }} catch (e) {{}}
       }}
     }}
 
@@ -1790,13 +1794,6 @@ def build_full_dashboard(
       updateStyleButtonHighlight('ballstick');
       if (typeof draw3DConformer === 'function') {{
         draw3DConformer();
-      }}
-      if (viewer3D) {{
-        try {{
-          viewer3D.spin(false);
-          viewer3D.zoomTo();
-          viewer3D.render();
-        }} catch (e) {{}}
       }}
     }}
 
@@ -1874,8 +1871,8 @@ def build_full_dashboard(
     function resetAnalogFilters() {{
       const simInput = document.getElementById('similarity-filter');
       const mwtInput = document.getElementById('mwt-filter');
-      if (simInput) simInput.value = 70;
-      if (mwtInput) mwtInput.value = 800;
+      if (simInput) simInput.value = simInput.getAttribute('min') || '0';
+      if (mwtInput) mwtInput.value = mwtInput.getAttribute('max') || '800';
       updateAnalogFilters();
     }}
 
@@ -1913,11 +1910,17 @@ def build_full_dashboard(
       }} catch (e) {{}}
 
       const mol = rawData.molecule || {{}};
-      const centerId = mol.molecule_chembl_id || 'CHEMBL25';
-      const centerName = mol.pref_name || 'Target Compound';
+      const analogs = Array.isArray(rawData.similarities) ? rawData.similarities : [];
+      const centerId = mol.molecule_chembl_id || (analogs.length > 0 ? analogs[0].molecule_chembl_id : '');
+      const centerName = mol.pref_name || (analogs.length > 0 ? (analogs[0].pref_name || centerId) : 'Query Compound');
 
       nodes = [];
       links = [];
+
+      if (!centerId && analogs.length === 0) {{
+        viewport.innerHTML = '<text x="' + (networkWidth / 2) + '" y="' + (networkHeight / 2) + '" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary)">No structural similarity network available</text>';
+        return;
+      }}
 
       const cx = networkWidth / 2;
       const cy = networkHeight / 2;
@@ -1937,15 +1940,7 @@ def build_full_dashboard(
         details: centerId + ' (' + centerName + ') - Query Compound'
       }});
 
-      const analogs = rawData.similarities || [];
-      const defaultAnalogs = [
-        {{ molecule_chembl_id: 'CHEMBL26', pref_name: 'SALICYLIC ACID', similarity: 91.2, full_mwt: 138.12 }},
-        {{ molecule_chembl_id: 'CHEMBL112', pref_name: 'DIFLUNISAL', similarity: 86.4, full_mwt: 250.2 }},
-        {{ molecule_chembl_id: 'CHEMBL1235', pref_name: 'SALSALATE', similarity: 84.7, full_mwt: 258.23 }},
-        {{ molecule_chembl_id: 'CHEMBL501', pref_name: 'BENORYLATE', similarity: 81.3, full_mwt: 313.31 }}
-      ];
-      const sourceList = analogs.filter(a => a.molecule_chembl_id !== centerId);
-      const finalAnalogs = sourceList.length > 0 ? sourceList : defaultAnalogs;
+      const finalAnalogs = analogs.filter(a => a && a.molecule_chembl_id && a.molecule_chembl_id !== centerId);
 
       finalAnalogs.forEach((an, i) => {{
         const sim = parseFloat(an.similarity || 85.0);
@@ -2066,7 +2061,7 @@ def build_full_dashboard(
           const fw = n.isCenter ? '600' : '500';
           const fs = n.isCenter ? '11' : '10';
           parts.push('<circle cx="' + n.x.toFixed(1) + '" cy="' + n.y.toFixed(1) + '" r="' + n.radius + '" fill="' + n.color + '" stroke="var(--bg-surface)" stroke-width="2"/>');
-          parts.push('<text x="' + n.x.toFixed(1) + '" y="' + (n.y + n.radius + 13).toFixed(1) + '" fill="var(--text-primary)" font-family="IBM Plex Mono, monospace" font-size="' + fs + '" font-weight="' + fw + '" text-anchor="middle">' + n.id + '</text>');
+          parts.push('<text x="' + n.x.toFixed(1) + '" y="' + (n.y + n.radius + 13).toFixed(1) + '" fill="var(--text-primary)" font-family="IBM Plex Mono, monospace" font-size="' + fs + '" font-weight="' + fw + '" text-anchor="middle">' + escapeXml(n.id) + '</text>');
         }}
         parts.push('</g>');
         viewport.innerHTML = parts.join('');
@@ -2074,8 +2069,7 @@ def build_full_dashboard(
 
       function stepPhysics() {{
         if (!physicsRunning) {{
-          renderPhysicsNetwork();
-          physicsAnimId = requestAnimationFrame(stepPhysics);
+          physicsAnimId = null;
           return;
         }}
 
@@ -2146,9 +2140,10 @@ def build_full_dashboard(
         physicsAnimId = requestAnimationFrame(stepPhysics);
       }}
 
+      stepPhysicsLoop = stepPhysics;
       renderPhysicsNetwork();
       if (physicsAnimId) cancelAnimationFrame(physicsAnimId);
-      physicsAnimId = requestAnimationFrame(stepPhysics);
+      physicsAnimId = physicsRunning ? requestAnimationFrame(stepPhysics) : null;
     }}
 
     function zoomNetwork(factor) {{
@@ -2166,6 +2161,12 @@ def build_full_dashboard(
       if (btn) {{
         btn.textContent = physicsRunning ? 'Pause' : 'Resume';
         btn.classList.toggle('active', !physicsRunning);
+      }}
+      if (physicsRunning && !physicsAnimId && typeof stepPhysicsLoop === 'function') {{
+        physicsAnimId = requestAnimationFrame(stepPhysicsLoop);
+      }} else if (!physicsRunning && physicsAnimId) {{
+        cancelAnimationFrame(physicsAnimId);
+        physicsAnimId = null;
       }}
     }}
 
@@ -2193,8 +2194,10 @@ def build_full_dashboard(
           n.vx = 0;
           n.vy = 0;
         }} else {{
-          const angle = n.initAngle || ((idx / Math.max(1, nodes.length - 1)) * 2 * Math.PI);
-          const dist = n.initDist || 110;
+          const angle = (n.initAngle !== undefined && n.initAngle !== null)
+            ? n.initAngle
+            : ((idx / Math.max(1, nodes.length - 1)) * 2 * Math.PI);
+          const dist = (n.initDist !== undefined && n.initDist !== null) ? n.initDist : 110;
           n.x = cx + dist * Math.cos(angle);
           n.y = cy + dist * Math.sin(angle);
           n.vx = 0;
@@ -2225,6 +2228,7 @@ def build_full_dashboard(
 
 
 def main() -> None:
+  _configure_stdio()
   parser = argparse.ArgumentParser(description="Generate comprehensive interactive HTML5 ChEMBL dashboard.")
   parser.add_argument("--compound_json", type=str, default=None, help="Path to compound JSON file")
   parser.add_argument("--sdf", type=str, default=None, help="Path to SDF 3D conformer file")
@@ -2232,39 +2236,51 @@ def main() -> None:
   parser.add_argument("--activity_json", type=str, default=None, help="Path to activity JSON file")
   parser.add_argument("--drug_json", type=str, default=None, help="Path to drug indication/mechanism JSON")
   parser.add_argument("--similarity_json", type=str, default=None, help="Path to similarity JSON file")
+  parser.add_argument("--query_type", type=str, default=None, help="Query category label for header")
+  parser.add_argument("--query_value", type=str, default=None, help="Query identifier or value for header")
   parser.add_argument("--title", type=str, default="ChEMBL Analytical Dashboard", help="Dashboard title")
   parser.add_argument("-o", "--output", type=str, required=True, help="Output HTML file path")
   args = parser.parse_args()
 
-  compound_data = None
-  if args.compound_json and os.path.exists(args.compound_json):
-    with open(args.compound_json, "r", encoding="utf-8") as f:
-      compound_data = json.load(f)
+  if not args.output.strip():
+    parser.error("--output path must be non-empty")
 
-  sdf_content = None
-  if args.sdf and os.path.exists(args.sdf):
-    with open(args.sdf, "r", encoding="utf-8", errors="replace") as f:
-      sdf_content = f.read()
+  def _load_json_object(path: str | None, flag: str) -> dict[str, Any] | None:
+    if path is None:
+      return None
+    if not path.strip() or not os.path.isfile(path):
+      parser.error(f"{flag} file not found: {path!r}")
+    try:
+      with open(path, "r", encoding="utf-8") as f:
+        obj = json.load(f)
+    except json.JSONDecodeError as e:
+      parser.error(f"{flag} is not valid JSON: {e}")
+    if not isinstance(obj, dict):
+      parser.error(f"{flag} must contain a JSON object, got {type(obj).__name__}")
+    return obj
 
-  svg_content = None
-  if args.image and os.path.exists(args.image):
-    with open(args.image, "r", encoding="utf-8", errors="replace") as f:
-      svg_content = f.read()
+  def _load_text_file(path: str | None, flag: str) -> str | None:
+    if path is None:
+      return None
+    if not path.strip() or not os.path.isfile(path):
+      parser.error(f"{flag} file not found: {path!r}")
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+      return f.read()
 
-  activity_data = None
-  if args.activity_json and os.path.exists(args.activity_json):
-    with open(args.activity_json, "r", encoding="utf-8") as f:
-      activity_data = json.load(f)
+  compound_data = _load_json_object(args.compound_json, "--compound_json")
+  sdf_content = _load_text_file(args.sdf, "--sdf")
+  svg_content = _load_text_file(args.image, "--image")
+  activity_data = _load_json_object(args.activity_json, "--activity_json")
+  drug_data = _load_json_object(args.drug_json, "--drug_json")
+  similarity_data = _load_json_object(args.similarity_json, "--similarity_json")
 
-  drug_data = None
-  if args.drug_json and os.path.exists(args.drug_json):
-    with open(args.drug_json, "r", encoding="utf-8") as f:
-      drug_data = json.load(f)
-
-  similarity_data = None
-  if args.similarity_json and os.path.exists(args.similarity_json):
-    with open(args.similarity_json, "r", encoding="utf-8") as f:
-      similarity_data = json.load(f)
+  query_context: dict[str, Any] | None = None
+  if args.query_type or args.query_value:
+    query_context = {}
+    if args.query_type:
+      query_context["type"] = args.query_type
+    if args.query_value:
+      query_context["value"] = args.query_value
 
   dashboard_html = build_full_dashboard(
       title=args.title,
@@ -2274,6 +2290,7 @@ def main() -> None:
       activity_data=activity_data,
       drug_data=drug_data,
       similarity_data=similarity_data,
+      query_context=query_context,
   )
 
   out_dir = os.path.dirname(args.output)
@@ -2282,13 +2299,16 @@ def main() -> None:
   with open(args.output, "w", encoding="utf-8") as f:
     f.write(dashboard_html)
 
-  ws_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+  ws_root = os.path.abspath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
   try:
     abs_out = os.path.abspath(args.output)
-    rel_out = os.path.relpath(abs_out, ws_root) if abs_out.startswith(ws_root) else args.output
-    if not rel_out.startswith((".", "/")):
-      rel_out = f"./{rel_out}"
-  except Exception:
+    if os.path.commonpath([abs_out, ws_root]) == ws_root:
+      rel_out = os.path.relpath(abs_out, ws_root)
+      if not rel_out.startswith((".", "/")):
+        rel_out = f"./{rel_out}"
+    else:
+      rel_out = args.output
+  except (ValueError, OSError):
     rel_out = args.output
   print(f"Generated standalone dashboard HTML at {rel_out}")
 

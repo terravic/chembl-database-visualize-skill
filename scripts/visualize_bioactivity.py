@@ -25,7 +25,19 @@ import html
 import json
 import math
 import os
+import sys
 from typing import Any
+
+from chembl_api import UNIT_CONVERSION_TO_NM
+
+
+def _configure_stdio() -> None:
+  for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+      try:
+        stream.reconfigure(errors="replace")
+      except Exception:
+        pass
 
 
 def calculate_pic50(normalized_val_nm: float | None) -> float | None:
@@ -34,7 +46,7 @@ def calculate_pic50(normalized_val_nm: float | None) -> float | None:
     return None
   try:
     val = float(normalized_val_nm)
-    if val <= 0:
+    if not math.isfinite(val) or val <= 0:
       return None
     return round(9.0 - math.log10(val), 2)
   except (ValueError, TypeError):
@@ -48,14 +60,25 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
   potency_counts = {"high": 0, "moderate": 0, "weak": 0}
   target_affinities: dict[str, list[float]] = {}
 
-  for rec in raw_activities:
+  for rec in (raw_activities or []):
+    if not isinstance(rec, dict):
+      continue
     std_val = rec.get("normalized_value_nM")
+    if std_val is not None:
+      try:
+        std_val = float(std_val)
+        if not math.isfinite(std_val):
+          std_val = None
+      except (ValueError, TypeError):
+        std_val = None
     if std_val is None:
       try:
         raw_std = rec.get("standard_value")
-        raw_units = (rec.get("standard_units") or "").strip().lower()
-        if raw_std is not None and raw_units in ("nm", ""):
-          std_val = float(raw_std)
+        raw_units = (rec.get("standard_units") or "").strip()
+        factor = UNIT_CONVERSION_TO_NM.get(raw_units)
+        if raw_std is not None and factor is not None:
+          v = float(raw_std) * factor
+          std_val = round(v, 4) if math.isfinite(v) else None
       except (ValueError, TypeError):
         std_val = None
 
@@ -63,12 +86,14 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
     if pic50 is not None:
       try:
         pic50 = float(pic50)
+        if not math.isfinite(pic50):
+          pic50 = None
       except (ValueError, TypeError):
         pic50 = None
     if pic50 is None:
       pic50 = calculate_pic50(std_val)
 
-    if std_val is not None:
+    if std_val is not None and std_val > 0.0:
       if std_val < 100.0:
         tier = "High (<100 nM)"
         potency_counts["high"] += 1
@@ -130,7 +155,12 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
 
 def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: int = 230) -> str:
   """Generate an SVG histogram of pIC50 values."""
-  if not pic50_values:
+  finite_vals = [
+      float(v)
+      for v in (pic50_values or [])
+      if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+  ]
+  if not finite_vals:
     return f"""<svg viewBox="0 0 {width} {height}" width="100%" height="100%">
       <rect width="{width}" height="{height}" fill="transparent"/>
       <text x="{width/2}" y="{height/2}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary, #787774)">No numerical pIC50 records available</text>
@@ -141,7 +171,7 @@ def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: 
   bin_width = (bin_max - bin_min) / num_bins
   bins = [0] * num_bins
 
-  for v in pic50_values:
+  for v in finite_vals:
     idx = int((v - bin_min) / bin_width)
     if idx < 0:
       idx = 0
@@ -336,13 +366,24 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
 
 
 def main() -> None:
+  _configure_stdio()
   parser = argparse.ArgumentParser(description="Generate bioactivity visualizer card.")
   parser.add_argument("--activity_json", type=str, required=True, help="Path to activity JSON")
   parser.add_argument("--output_html", type=str, required=True, help="Path to output HTML")
   args = parser.parse_args()
 
-  with open(args.activity_json, "r", encoding="utf-8") as f:
-    data = json.load(f)
+  if not args.activity_json.strip() or not os.path.isfile(args.activity_json):
+    parser.error(f"--activity_json file not found: {args.activity_json!r}")
+  if not args.output_html.strip():
+    parser.error("--output_html must be non-empty")
+
+  try:
+    with open(args.activity_json, "r", encoding="utf-8") as f:
+      data = json.load(f)
+  except json.JSONDecodeError as e:
+    parser.error(f"--activity_json is not valid JSON: {e}")
+  if not isinstance(data, dict):
+    parser.error(f"--activity_json must contain a JSON object, got {type(data).__name__}")
 
   html_out = render_bioactivity_card(data)
   out_dir = os.path.dirname(args.output_html)

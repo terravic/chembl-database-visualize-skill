@@ -27,7 +27,61 @@ import json
 import math
 import os
 import re
+import sys
 from typing import Any
+
+
+def _configure_stdio() -> None:
+  for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+      try:
+        stream.reconfigure(errors="replace")
+      except Exception:
+        pass
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+  if val is None or isinstance(val, bool):
+    return default
+  try:
+    f = float(val)
+    return f if math.isfinite(f) else default
+  except (ValueError, TypeError):
+    return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+  if val is None or isinstance(val, bool):
+    return default
+  try:
+    f = float(val)
+    return int(round(f)) if math.isfinite(f) else default
+  except (ValueError, TypeError):
+    return default
+
+
+def _sanitize_svg(svg: str) -> str:
+  """Strip active script, foreignObject, event handlers, and unsafe URIs from SVG."""
+  cleaned = re.sub(r"<script\b[^>]*>.*?</script>", "", svg, flags=re.IGNORECASE | re.DOTALL)
+  cleaned = re.sub(r"<script\b[^>]*/?>", "", cleaned, flags=re.IGNORECASE)
+  cleaned = re.sub(
+      r"<foreignObject\b[^>]*>.*?</foreignObject>", "", cleaned, flags=re.IGNORECASE | re.DOTALL
+  )
+  cleaned = re.sub(r"<foreignObject\b[^>]*/?>", "", cleaned, flags=re.IGNORECASE)
+  cleaned = re.sub(
+      r'\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', "", cleaned, flags=re.IGNORECASE
+  )
+  cleaned = re.sub(
+      r'\s+(?:xlink:)?(?:href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html)[^"]*"|\'\s*(?:javascript|vbscript|data:text/html)[^\']*\')',
+      "",
+      cleaned,
+      flags=re.IGNORECASE,
+  )
+  cleaned = re.sub(r'<rect[^>]*fill=["\']#(?:ffffff|fff)["\'][^>]*/>', "", cleaned, flags=re.IGNORECASE)
+  cleaned = re.sub(r'<rect[^>]*fill=["\']white["\'][^>]*/>', "", cleaned, flags=re.IGNORECASE)
+  cleaned = re.sub(r"Roboto,?\s*", "", cleaned, flags=re.IGNORECASE)
+  cleaned = re.sub(r"Inter,?\s*", "", cleaned, flags=re.IGNORECASE)
+  return cleaned
 
 RO5_THRESHOLDS = {
     "mwt": {"name": "MW (Da)", "max": 500.0, "scale_max": 800.0, "field": "full_mwt"},
@@ -39,14 +93,15 @@ RO5_THRESHOLDS = {
 }
 
 
-def evaluate_lipinski(properties: dict[str, Any]) -> dict[str, Any]:
+def evaluate_lipinski(properties: dict[str, Any] | None) -> dict[str, Any]:
   """Evaluate Lipinski Rule of 5 and return metric values and violations."""
-  mwt = float(properties.get("full_mwt") or 0.0)
-  alogp = float(properties.get("alogp") or 0.0)
-  hbd = int(properties.get("hbd") or 0)
-  hba = int(properties.get("hba") or 0)
-  rtb = int(properties.get("rtb") or 0)
-  psa = float(properties.get("psa") or 0.0)
+  props = properties or {}
+  mwt = _safe_float(props.get("full_mwt"), 0.0)
+  alogp = _safe_float(props.get("alogp"), 0.0)
+  hbd = _safe_int(props.get("hbd"), 0)
+  hba = _safe_int(props.get("hba"), 0)
+  rtb = _safe_int(props.get("rtb"), 0)
+  psa = _safe_float(props.get("psa"), 0.0)
 
   violations = 0
   details = []
@@ -188,36 +243,32 @@ def generate_radar_svg(metrics: dict[str, Any], width: int = 360, height: int = 
 
 def render_color_chemical_svg(
     svg_content: str | None,
-    chembl_id: str = "CHEMBL25",
+    chembl_id: str = "",
     smiles: str = "",
 ) -> str:
-  """Format and enhance 2D chemical structure SVG with vibrant colors and theme adaptation."""
-  if svg_content and "<svg" in svg_content:
-    svg = svg_content
-    svg = re.sub(r'<rect[^>]*fill=["\']#(?:ffffff|fff)["\'][^>]*/>', '', svg, flags=re.IGNORECASE)
-    svg = re.sub(r'<rect[^>]*fill=["\']white["\'][^>]*/>', '', svg, flags=re.IGNORECASE)
-    svg = re.sub(r'Roboto,?\s*', '', svg, flags=re.IGNORECASE)
-    svg = re.sub(r'Inter,?\s*', '', svg, flags=re.IGNORECASE)
-    return svg
+  """Sanitize and enhance 2D chemical structure SVG with theme adaptation."""
+  if svg_content and re.search(r"<svg\b", svg_content, flags=re.IGNORECASE):
+    sanitized = _sanitize_svg(svg_content)
+    if re.search(r"<svg\b", sanitized, flags=re.IGNORECASE):
+      return sanitized
 
-  ws_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-  for candidate in [
-      os.path.join(ws_root, "assets", "chembl25_aspirin.svg"),
-      os.path.join(ws_root, "sample_data", "chembl25_aspirin.svg"),
-  ]:
-    if os.path.exists(candidate):
-      try:
-        with open(candidate, "r", encoding="utf-8") as f:
-          content = f.read()
-        if "<svg" in content:
-          content = re.sub(r'<rect[^>]*fill=["\']#(?:ffffff|fff)["\'][^>]*/>', '', content, flags=re.IGNORECASE)
-          content = re.sub(r'<rect[^>]*fill=["\']white["\'][^>]*/>', '', content, flags=re.IGNORECASE)
-          return content
-      except Exception:
-        pass
+  if chembl_id and chembl_id.upper() == "CHEMBL25":
+    ws_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for candidate in [
+        os.path.join(ws_root, "assets", "chembl25_aspirin.svg"),
+        os.path.join(ws_root, "sample_data", "chembl25_aspirin.svg"),
+    ]:
+      if os.path.exists(candidate):
+        try:
+          with open(candidate, "r", encoding="utf-8") as f:
+            content = f.read()
+          if re.search(r"<svg\b", content, flags=re.IGNORECASE):
+            return _sanitize_svg(content)
+        except Exception:
+          pass
 
   if smiles and smiles != "N/A":
-    return f'<div class="empty-state"><span class="section-label">Canonical SMILES</span><code class="mono-code">{html.escape(smiles)}</code></div>'
+    return f'<div class="empty-state"><span class="section-label">Canonical SMILES</span><code class="mono-code">{html.escape(str(smiles))}</code></div>'
 
   return '<div class="empty-state">2D Structure Preview Unavailable</div>'
 
@@ -228,21 +279,29 @@ def render_compound_card(
     svg_content: str | None = None,
 ) -> str:
   """Render a flat Bento grid section for the compound with Zoom/Reset controls."""
-  mol = molecule_data
+  mol = molecule_data or {}
   props = mol.get("molecule_properties") or mol.get("properties") or {}
   metrics = evaluate_lipinski(props)
   radar_svg = generate_radar_svg(metrics)
 
-  chembl_id = mol.get("molecule_chembl_id") or "UNKNOWN"
-  pref_name = mol.get("pref_name") or "Unspecified Compound"
-  max_phase = mol.get("max_phase")
-  phase_text = f"Phase {max_phase}" if max_phase is not None else "Preclinical"
-  formula = props.get("full_molformula") or "N/A"
+  chembl_id = str(mol.get("molecule_chembl_id") or "UNKNOWN")
+  pref_name = str(mol.get("pref_name") or "Unspecified Compound")
+  raw_phase = mol.get("max_phase")
+  if raw_phase is not None:
+    try:
+      phase_f = float(raw_phase)
+      phase_num = int(phase_f) if phase_f.is_integer() else phase_f
+      phase_text = f"Phase {phase_num}" if math.isfinite(phase_f) else "Preclinical"
+    except (ValueError, TypeError):
+      phase_text = f"Phase {raw_phase}"
+  else:
+    phase_text = "Preclinical"
+  formula = str(props.get("full_molformula") or "N/A")
   structures = mol.get("molecule_structures") or mol.get("structure") or {}
-  smiles = structures.get("canonical_smiles") or "N/A"
-  inchi_key = structures.get("standard_inchi_key") or "N/A"
+  smiles = str(structures.get("canonical_smiles") or "N/A")
+  inchi_key = str(structures.get("standard_inchi_key") or "N/A")
 
-  has_3d = bool(sdf_content and ("V2000" in sdf_content or "V3000" in sdf_content or "M  END" in sdf_content))
+  has_3d = bool(sdf_content and ("V2000" in sdf_content or "V3000" in sdf_content))
   svg_display = render_color_chemical_svg(svg_content, chembl_id=chembl_id, smiles=smiles)
 
   # Display status indicator only when in an error/violation state
@@ -390,6 +449,7 @@ def render_compound_card(
 
 
 def main() -> None:
+  _configure_stdio()
   parser = argparse.ArgumentParser(description="Generate compound physicochemical profile.")
   parser.add_argument("--molecule_json", type=str, required=True, help="Path to molecule JSON file")
   parser.add_argument("--sdf_file", type=str, default=None, help="Path to SDF 3D conformer file")
@@ -397,16 +457,30 @@ def main() -> None:
   parser.add_argument("--output_html", type=str, required=True, help="Path to output HTML file")
   args = parser.parse_args()
 
-  with open(args.molecule_json, "r", encoding="utf-8") as f:
-    mol_data = json.load(f)
+  if not args.molecule_json.strip() or not os.path.isfile(args.molecule_json):
+    parser.error(f"--molecule_json file not found: {args.molecule_json!r}")
+  if not args.output_html.strip():
+    parser.error("--output_html must be non-empty")
+
+  try:
+    with open(args.molecule_json, "r", encoding="utf-8") as f:
+      mol_data = json.load(f)
+  except json.JSONDecodeError as e:
+    parser.error(f"--molecule_json is not valid JSON: {e}")
+  if not isinstance(mol_data, dict):
+    parser.error(f"--molecule_json must contain a JSON object, got {type(mol_data).__name__}")
 
   sdf_content = None
-  if args.sdf_file and os.path.exists(args.sdf_file):
+  if args.sdf_file is not None:
+    if not args.sdf_file.strip() or not os.path.isfile(args.sdf_file):
+      parser.error(f"--sdf_file not found: {args.sdf_file!r}")
     with open(args.sdf_file, "r", encoding="utf-8", errors="replace") as f:
       sdf_content = f.read()
 
   svg_content = None
-  if args.image_file and os.path.exists(args.image_file):
+  if args.image_file is not None:
+    if not args.image_file.strip() or not os.path.isfile(args.image_file):
+      parser.error(f"--image_file not found: {args.image_file!r}")
     with open(args.image_file, "r", encoding="utf-8", errors="replace") as f:
       svg_content = f.read()
 
