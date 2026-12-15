@@ -23,65 +23,58 @@ from __future__ import annotations
 
 import argparse
 import html
-import json
 import math
 import os
 import re
-import sys
 from typing import Any
 
+from _common import (
+    configure_stdio,
+    get_project_root,
+    has_3d_sdf,
+    load_json_object_cli,
+    load_text_file_cli,
+    non_empty_str,
+    parse_finite_float,
+    safe_float,
+    safe_int,
+    write_text_file,
+)
 
-def _configure_stdio() -> None:
-  for stream in (sys.stdout, sys.stderr):
-    if hasattr(stream, "reconfigure"):
-      try:
-        stream.reconfigure(errors="replace")
-      except Exception:
-        pass
+_SVG_TAG_RE = re.compile(r"<svg\b", re.IGNORECASE)
+
+# Security sanitization patterns: strip active scripts, foreignObject, inline handlers, and unsafe URIs.
+_SVG_SECURITY_PATTERNS = (
+    re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL),
+    re.compile(r"<script\b[^>]*/?>", re.IGNORECASE),
+    re.compile(r"<foreignObject\b[^>]*>.*?</foreignObject>", re.IGNORECASE | re.DOTALL),
+    re.compile(r"<foreignObject\b[^>]*/?>", re.IGNORECASE),
+    re.compile(r'\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE),
+    re.compile(
+        r'\s+(?:xlink:)?(?:href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html)[^"]*"|\'\s*(?:javascript|vbscript|data:text/html)[^\']*\')',
+        re.IGNORECASE,
+    ),
+)
+
+# Cosmetic theme adaptation patterns: remove opaque white background rects and non-theme fonts.
+_SVG_THEME_PATTERNS = (
+    re.compile(r'<rect[^>]*fill=["\'](?:#(?:ffffff|fff)|white)["\'][^>]*/>', re.IGNORECASE),
+    re.compile(r"(?:Roboto|Inter),?\s*", re.IGNORECASE),
+)
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
-  if val is None or isinstance(val, bool):
-    return default
-  try:
-    f = float(val)
-    return f if math.isfinite(f) else default
-  except (ValueError, TypeError):
-    return default
-
-
-def _safe_int(val: Any, default: int = 0) -> int:
-  if val is None or isinstance(val, bool):
-    return default
-  try:
-    f = float(val)
-    return int(round(f)) if math.isfinite(f) else default
-  except (ValueError, TypeError):
-    return default
-
-
-def _sanitize_svg(svg: str) -> str:
+def sanitize_svg(svg: str) -> str:
   """Strip active script, foreignObject, event handlers, and unsafe URIs from SVG."""
-  cleaned = re.sub(r"<script\b[^>]*>.*?</script>", "", svg, flags=re.IGNORECASE | re.DOTALL)
-  cleaned = re.sub(r"<script\b[^>]*/?>", "", cleaned, flags=re.IGNORECASE)
-  cleaned = re.sub(
-      r"<foreignObject\b[^>]*>.*?</foreignObject>", "", cleaned, flags=re.IGNORECASE | re.DOTALL
-  )
-  cleaned = re.sub(r"<foreignObject\b[^>]*/?>", "", cleaned, flags=re.IGNORECASE)
-  cleaned = re.sub(
-      r'\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', "", cleaned, flags=re.IGNORECASE
-  )
-  cleaned = re.sub(
-      r'\s+(?:xlink:)?(?:href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html)[^"]*"|\'\s*(?:javascript|vbscript|data:text/html)[^\']*\')',
-      "",
-      cleaned,
-      flags=re.IGNORECASE,
-  )
-  cleaned = re.sub(r'<rect[^>]*fill=["\']#(?:ffffff|fff)["\'][^>]*/>', "", cleaned, flags=re.IGNORECASE)
-  cleaned = re.sub(r'<rect[^>]*fill=["\']white["\'][^>]*/>', "", cleaned, flags=re.IGNORECASE)
-  cleaned = re.sub(r"Roboto,?\s*", "", cleaned, flags=re.IGNORECASE)
-  cleaned = re.sub(r"Inter,?\s*", "", cleaned, flags=re.IGNORECASE)
+  cleaned = svg
+  for pattern in _SVG_SECURITY_PATTERNS:
+    cleaned = pattern.sub("", cleaned)
+  for pattern in _SVG_THEME_PATTERNS:
+    cleaned = pattern.sub("", cleaned)
   return cleaned
+
+
+# Keep private alias for backwards compatibility with internal callers.
+_sanitize_svg = sanitize_svg
 
 RO5_THRESHOLDS = {
     "mwt": {"name": "MW (Da)", "max": 500.0, "scale_max": 800.0, "field": "full_mwt"},
@@ -96,12 +89,12 @@ RO5_THRESHOLDS = {
 def evaluate_lipinski(properties: dict[str, Any] | None) -> dict[str, Any]:
   """Evaluate Lipinski Rule of 5 and return metric values and violations."""
   props = properties or {}
-  mwt = _safe_float(props.get("full_mwt"), 0.0)
-  alogp = _safe_float(props.get("alogp"), 0.0)
-  hbd = _safe_int(props.get("hbd"), 0)
-  hba = _safe_int(props.get("hba"), 0)
-  rtb = _safe_int(props.get("rtb"), 0)
-  psa = _safe_float(props.get("psa"), 0.0)
+  mwt = safe_float(props.get("full_mwt"), 0.0)
+  alogp = safe_float(props.get("alogp"), 0.0)
+  hbd = safe_int(props.get("hbd"), 0)
+  hba = safe_int(props.get("hba"), 0)
+  rtb = safe_int(props.get("rtb"), 0)
+  psa = safe_float(props.get("psa"), 0.0)
 
   violations = 0
   details = []
@@ -188,8 +181,9 @@ def generate_radar_svg(metrics: dict[str, Any], width: int = 360, height: int = 
     limit = info["max"]
     scale_max = info["scale_max"]
 
+    # Map compliant values into [0, 0.65] (inside the Ro5 ring) and excesses into [0.65, 1.0].
     if val <= limit:
-      val_frac = (val / limit) * threshold_frac if limit > 0 else 0.0
+      val_frac = (val / limit) * threshold_frac
     else:
       excess = min(val - limit, scale_max - limit)
       val_frac = threshold_frac + (excess / (scale_max - limit)) * (1.0 - threshold_frac)
@@ -241,31 +235,49 @@ def generate_radar_svg(metrics: dict[str, Any], width: int = 360, height: int = 
   return svg
 
 
+def _load_aspirin_fallback_svg() -> str | None:
+  """Load bundled Aspirin 2D SVG fixture when available."""
+  ws_root = get_project_root()
+  for subdir in ("assets", "sample_data"):
+    candidate = os.path.join(ws_root, subdir, "chembl25_aspirin.svg")
+    try:
+      with open(candidate, "r", encoding="utf-8") as f:
+        content = f.read()
+    except OSError:
+      continue
+    if _SVG_TAG_RE.search(content):
+      return sanitize_svg(content)
+  return None
+
+
+def _format_phase_label(raw_phase: Any) -> str:
+  """Format ChEMBL max_phase (which may be numeric or string like '4.0') for display."""
+  if raw_phase is None:
+    return "Preclinical"
+  phase_f = parse_finite_float(raw_phase)
+  if phase_f is not None:
+    phase_num = int(phase_f) if phase_f.is_integer() else phase_f
+    return f"Phase {phase_num}"
+  return "Preclinical" if isinstance(raw_phase, (int, float)) else f"Phase {raw_phase}"
+
+
 def render_color_chemical_svg(
     svg_content: str | None,
     chembl_id: str = "",
     smiles: str = "",
+    *,
+    _svg_sanitized: bool = False,
 ) -> str:
   """Sanitize and enhance 2D chemical structure SVG with theme adaptation."""
-  if svg_content and re.search(r"<svg\b", svg_content, flags=re.IGNORECASE):
-    sanitized = _sanitize_svg(svg_content)
-    if re.search(r"<svg\b", sanitized, flags=re.IGNORECASE):
+  if svg_content and _SVG_TAG_RE.search(svg_content):
+    sanitized = svg_content if _svg_sanitized else sanitize_svg(svg_content)
+    if _SVG_TAG_RE.search(sanitized):
       return sanitized
 
   if chembl_id and chembl_id.upper() == "CHEMBL25":
-    ws_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for candidate in [
-        os.path.join(ws_root, "assets", "chembl25_aspirin.svg"),
-        os.path.join(ws_root, "sample_data", "chembl25_aspirin.svg"),
-    ]:
-      if os.path.exists(candidate):
-        try:
-          with open(candidate, "r", encoding="utf-8") as f:
-            content = f.read()
-          if re.search(r"<svg\b", content, flags=re.IGNORECASE):
-            return _sanitize_svg(content)
-        except Exception:
-          pass
+    fallback = _load_aspirin_fallback_svg()
+    if fallback:
+      return fallback
 
   if smiles and smiles != "N/A":
     return f'<div class="empty-state"><span class="section-label">Canonical SMILES</span><code class="mono-code">{html.escape(str(smiles))}</code></div>'
@@ -273,10 +285,41 @@ def render_color_chemical_svg(
   return '<div class="empty-state">2D Structure Preview Unavailable</div>'
 
 
+_DESCRIPTOR_CELL_SPECS = (
+    ("Molecular Weight", "mwt", ".2f", " <small>Da</small>", "500", True),
+    ("Lipophilicity (AlogP)", "alogp", ".2f", "", "5.0", True),
+    ("H-Bond Donors", "hbd", "d", "", "5", True),
+    ("H-Bond Acceptors", "hba", "d", "", "10", True),
+    ("Rotatable Bonds", "rtb", "d", "", "10", False),
+    ("Polar Surface Area", "psa", ".1f", " <small>&Aring;&sup2;</small>", "140", False),
+)
+
+
+def _render_descriptor_cells(metrics: dict[str, Any]) -> str:
+  """Render the 6-cell physicochemical descriptor matrix from RO5_THRESHOLDS."""
+  cells = []
+  for label, key, fmt, unit_html, limit_label, highlight_violation in _DESCRIPTOR_CELL_SPECS:
+    val = metrics[key]
+    style_attr = ""
+    if highlight_violation:
+      color = "#E11D48" if val > RO5_THRESHOLDS[key]["max"] else "var(--text-primary)"
+      style_attr = f' style="color: {color}"'
+    cells.append(
+        f"""          <div class="descriptor-cell">
+            <span class="descriptor-label">{label}</span>
+            <span class="descriptor-value"{style_attr}>{format(val, fmt)}{unit_html}</span>
+            <span class="descriptor-limit">Threshold &le; {limit_label}</span>
+          </div>"""
+    )
+  return "\n".join(cells)
+
+
 def render_compound_card(
     molecule_data: dict[str, Any],
     sdf_content: str | None = None,
     svg_content: str | None = None,
+    *,
+    _svg_sanitized: bool = False,
 ) -> str:
   """Render a flat Bento grid section for the compound with Zoom/Reset controls."""
   mol = molecule_data or {}
@@ -286,23 +329,20 @@ def render_compound_card(
 
   chembl_id = str(mol.get("molecule_chembl_id") or "UNKNOWN")
   pref_name = str(mol.get("pref_name") or "Unspecified Compound")
-  raw_phase = mol.get("max_phase")
-  if raw_phase is not None:
-    try:
-      phase_f = float(raw_phase)
-      phase_num = int(phase_f) if phase_f.is_integer() else phase_f
-      phase_text = f"Phase {phase_num}" if math.isfinite(phase_f) else "Preclinical"
-    except (ValueError, TypeError):
-      phase_text = f"Phase {raw_phase}"
-  else:
-    phase_text = "Preclinical"
+  phase_text = _format_phase_label(mol.get("max_phase"))
   formula = str(props.get("full_molformula") or "N/A")
   structures = mol.get("molecule_structures") or mol.get("structure") or {}
   smiles = str(structures.get("canonical_smiles") or "N/A")
   inchi_key = str(structures.get("standard_inchi_key") or "N/A")
 
-  has_3d = bool(sdf_content and ("V2000" in sdf_content or "V3000" in sdf_content))
-  svg_display = render_color_chemical_svg(svg_content, chembl_id=chembl_id, smiles=smiles)
+  has_3d = has_3d_sdf(sdf_content)
+  svg_display = render_color_chemical_svg(
+      svg_content,
+      chembl_id=chembl_id,
+      smiles=smiles,
+      _svg_sanitized=_svg_sanitized,
+  )
+  descriptor_cells_html = _render_descriptor_cells(metrics)
 
   # Display status indicator only when in an error/violation state
   violation_indicator = ""
@@ -399,36 +439,7 @@ def render_compound_card(
           <h3 class="cell-title">Physicochemical Descriptors</h3>
         </div>
         <div class="descriptor-matrix">
-          <div class="descriptor-cell">
-            <span class="descriptor-label">Molecular Weight</span>
-            <span class="descriptor-value" style="color: {'#E11D48' if metrics['mwt'] > 500 else 'var(--text-primary)'}">{metrics["mwt"]:.2f} <small>Da</small></span>
-            <span class="descriptor-limit">Threshold &le; 500</span>
-          </div>
-          <div class="descriptor-cell">
-            <span class="descriptor-label">Lipophilicity (AlogP)</span>
-            <span class="descriptor-value" style="color: {'#E11D48' if metrics['alogp'] > 5.0 else 'var(--text-primary)'}">{metrics["alogp"]:.2f}</span>
-            <span class="descriptor-limit">Threshold &le; 5.0</span>
-          </div>
-          <div class="descriptor-cell">
-            <span class="descriptor-label">H-Bond Donors</span>
-            <span class="descriptor-value" style="color: {'#E11D48' if metrics['hbd'] > 5 else 'var(--text-primary)'}">{metrics["hbd"]}</span>
-            <span class="descriptor-limit">Threshold &le; 5</span>
-          </div>
-          <div class="descriptor-cell">
-            <span class="descriptor-label">H-Bond Acceptors</span>
-            <span class="descriptor-value" style="color: {'#E11D48' if metrics['hba'] > 10 else 'var(--text-primary)'}">{metrics["hba"]}</span>
-            <span class="descriptor-limit">Threshold &le; 10</span>
-          </div>
-          <div class="descriptor-cell">
-            <span class="descriptor-label">Rotatable Bonds</span>
-            <span class="descriptor-value">{metrics["rtb"]}</span>
-            <span class="descriptor-limit">Threshold &le; 10</span>
-          </div>
-          <div class="descriptor-cell">
-            <span class="descriptor-label">Polar Surface Area</span>
-            <span class="descriptor-value">{metrics["psa"]:.1f} <small>&Aring;&sup2;</small></span>
-            <span class="descriptor-limit">Threshold &le; 140</span>
-          </div>
+{descriptor_cells_html}
         </div>
         <div class="identifier-strip">
           <div class="identifier-row">
@@ -449,47 +460,20 @@ def render_compound_card(
 
 
 def main() -> None:
-  _configure_stdio()
+  configure_stdio()
   parser = argparse.ArgumentParser(description="Generate compound physicochemical profile.")
   parser.add_argument("--molecule_json", type=str, required=True, help="Path to molecule JSON file")
   parser.add_argument("--sdf_file", type=str, default=None, help="Path to SDF 3D conformer file")
   parser.add_argument("--image_file", type=str, default=None, help="Path to SVG 2D structure file")
-  parser.add_argument("--output_html", type=str, required=True, help="Path to output HTML file")
+  parser.add_argument("--output_html", type=non_empty_str, required=True, help="Path to output HTML file")
   args = parser.parse_args()
 
-  if not args.molecule_json.strip() or not os.path.isfile(args.molecule_json):
-    parser.error(f"--molecule_json file not found: {args.molecule_json!r}")
-  if not args.output_html.strip():
-    parser.error("--output_html must be non-empty")
+  mol_data = load_json_object_cli(parser, args.molecule_json, "--molecule_json")
+  assert mol_data is not None
+  sdf_content = load_text_file_cli(parser, args.sdf_file, "--sdf_file")
+  svg_content = load_text_file_cli(parser, args.image_file, "--image_file")
 
-  try:
-    with open(args.molecule_json, "r", encoding="utf-8") as f:
-      mol_data = json.load(f)
-  except json.JSONDecodeError as e:
-    parser.error(f"--molecule_json is not valid JSON: {e}")
-  if not isinstance(mol_data, dict):
-    parser.error(f"--molecule_json must contain a JSON object, got {type(mol_data).__name__}")
-
-  sdf_content = None
-  if args.sdf_file is not None:
-    if not args.sdf_file.strip() or not os.path.isfile(args.sdf_file):
-      parser.error(f"--sdf_file not found: {args.sdf_file!r}")
-    with open(args.sdf_file, "r", encoding="utf-8", errors="replace") as f:
-      sdf_content = f.read()
-
-  svg_content = None
-  if args.image_file is not None:
-    if not args.image_file.strip() or not os.path.isfile(args.image_file):
-      parser.error(f"--image_file not found: {args.image_file!r}")
-    with open(args.image_file, "r", encoding="utf-8", errors="replace") as f:
-      svg_content = f.read()
-
-  card = render_compound_card(mol_data, sdf_content, svg_content)
-  out_dir = os.path.dirname(args.output_html)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
-  with open(args.output_html, "w", encoding="utf-8") as f:
-    f.write(card)
+  write_text_file(args.output_html, render_compound_card(mol_data, sdf_content, svg_content))
   print(f"Generated compound visualization card at {args.output_html}")
 
 

@@ -22,35 +22,45 @@ from __future__ import annotations
 
 import argparse
 import html
-import json
 import math
-import os
-import sys
+import statistics
 from typing import Any
 
-from chembl_api import UNIT_CONVERSION_TO_NM
-
-
-def _configure_stdio() -> None:
-  for stream in (sys.stdout, sys.stderr):
-    if hasattr(stream, "reconfigure"):
-      try:
-        stream.reconfigure(errors="replace")
-      except Exception:
-        pass
+from _common import (
+    configure_stdio,
+    load_json_object_cli,
+    non_empty_str,
+    parse_finite_float,
+    write_text_file,
+)
+from chembl_api import normalize_value_to_nm
 
 
 def calculate_pic50(normalized_val_nm: float | None) -> float | None:
   """Calculate pIC50 = 9 - log10(nM)."""
-  if normalized_val_nm is None:
+  val = parse_finite_float(normalized_val_nm)
+  if val is None or val <= 0.0:
     return None
-  try:
-    val = float(normalized_val_nm)
-    if not math.isfinite(val) or val <= 0:
-      return None
-    return round(9.0 - math.log10(val), 2)
-  except (ValueError, TypeError):
-    return None
+  return round(9.0 - math.log10(val), 2)
+
+
+def _extract_normalized_nm(rec: dict[str, Any]) -> float | None:
+  """Return finite normalized concentration in nM, converting standard units if needed."""
+  std_val = parse_finite_float(rec.get("normalized_value_nM"))
+  if std_val is not None:
+    return std_val
+  return normalize_value_to_nm(rec.get("standard_value"), rec.get("standard_units"))
+
+
+def _classify_potency(std_val: float | None) -> tuple[str, str | None]:
+  """Map a positive nM concentration to (tier_label, bucket_key)."""
+  if std_val is None or std_val <= 0.0:
+    return "Unclassified", None
+  if std_val < 100.0:
+    return "High (<100 nM)", "high"
+  if std_val <= 10000.0:
+    return "Moderate (100-10,000 nM)", "moderate"
+  return "Low (>10,000 nM)", "weak"
 
 
 def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
@@ -63,48 +73,14 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
   for rec in (raw_activities or []):
     if not isinstance(rec, dict):
       continue
-    std_val = rec.get("normalized_value_nM")
-    if std_val is not None:
-      try:
-        std_val = float(std_val)
-        if not math.isfinite(std_val):
-          std_val = None
-      except (ValueError, TypeError):
-        std_val = None
-    if std_val is None:
-      try:
-        raw_std = rec.get("standard_value")
-        raw_units = (rec.get("standard_units") or "").strip()
-        factor = UNIT_CONVERSION_TO_NM.get(raw_units)
-        if raw_std is not None and factor is not None:
-          v = float(raw_std) * factor
-          std_val = round(v, 4) if math.isfinite(v) else None
-      except (ValueError, TypeError):
-        std_val = None
-
-    pic50 = rec.get("pchembl_value")
-    if pic50 is not None:
-      try:
-        pic50 = float(pic50)
-        if not math.isfinite(pic50):
-          pic50 = None
-      except (ValueError, TypeError):
-        pic50 = None
+    std_val = _extract_normalized_nm(rec)
+    pic50 = parse_finite_float(rec.get("pchembl_value"))
     if pic50 is None:
       pic50 = calculate_pic50(std_val)
 
-    if std_val is not None and std_val > 0.0:
-      if std_val < 100.0:
-        tier = "High (<100 nM)"
-        potency_counts["high"] += 1
-      elif std_val <= 10000.0:
-        tier = "Moderate (100-10,000 nM)"
-        potency_counts["moderate"] += 1
-      else:
-        tier = "Low (>10,000 nM)"
-        potency_counts["weak"] += 1
-    else:
-      tier = "Unclassified"
+    tier, bucket = _classify_potency(std_val)
+    if bucket is not None:
+      potency_counts[bucket] += 1
 
     item = {
         "activity_id": rec.get("activity_id") or "N/A",
@@ -124,22 +100,15 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
 
     if pic50 is not None:
       pic50_values.append(pic50)
-      t_name = item["target_pref_name"]
-      target_affinities.setdefault(t_name, []).append(pic50)
+      target_affinities.setdefault(item["target_pref_name"], []).append(pic50)
 
   if pic50_values:
     pic50_values.sort()
-    n = len(pic50_values)
-    median_pic50 = (
-        pic50_values[n // 2]
-        if n % 2 != 0
-        else (pic50_values[n // 2 - 1] + pic50_values[n // 2]) / 2.0
-    )
     stats = {
-        "count": n,
-        "min": min(pic50_values),
-        "max": max(pic50_values),
-        "median": round(median_pic50, 2),
+        "count": len(pic50_values),
+        "min": pic50_values[0],
+        "max": pic50_values[-1],
+        "median": round(float(statistics.median(pic50_values)), 2),
     }
   else:
     stats = {"count": 0, "min": 0.0, "max": 0.0, "median": 0.0}
@@ -155,31 +124,25 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
 
 def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: int = 230) -> str:
   """Generate an SVG histogram of pIC50 values."""
-  finite_vals = [
-      float(v)
-      for v in (pic50_values or [])
-      if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-  ]
-  if not finite_vals:
+  bin_min, bin_max = 3.0, 11.0
+  num_bins = 8
+  bin_width = (bin_max - bin_min) / num_bins
+  bins = [0] * num_bins
+  finite_count = 0
+
+  for v in (pic50_values or ()):
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+      idx = max(0, min(num_bins - 1, int((float(v) - bin_min) / bin_width)))
+      bins[idx] += 1
+      finite_count += 1
+
+  if finite_count == 0:
     return f"""<svg viewBox="0 0 {width} {height}" width="100%" height="100%">
       <rect width="{width}" height="{height}" fill="transparent"/>
       <text x="{width/2}" y="{height/2}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary, #787774)">No numerical pIC50 records available</text>
     </svg>"""
 
-  bin_min, bin_max = 3.0, 11.0
-  num_bins = 8
-  bin_width = (bin_max - bin_min) / num_bins
-  bins = [0] * num_bins
-
-  for v in finite_vals:
-    idx = int((v - bin_min) / bin_width)
-    if idx < 0:
-      idx = 0
-    elif idx >= num_bins:
-      idx = num_bins - 1
-    bins[idx] += 1
-
-  max_count = max(bins) if max(bins) > 0 else 1
+  max_count = max(bins)
   margin_left = 36
   margin_bottom = 34
   margin_top = 22
@@ -259,7 +222,8 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
       val_color = "color:#E11D48;font-weight:600;"
     else:
       anomaly_cell = f'<span class="mono-secondary">{html.escape(r["assay_chembl_id"])}</span>'
-      val_color = "color:#059669;font-weight:600;" if (r["pIC50"] and r["pIC50"] >= 7.0) else "color:#D97706;"
+      is_potent = r["pIC50"] is not None and r["pIC50"] >= 7.0
+      val_color = "color:#059669;font-weight:600;" if is_potent else "color:#D97706;"
 
     table_rows.append(
         f"""<tr class="table-row">
@@ -366,31 +330,15 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
 
 
 def main() -> None:
-  _configure_stdio()
+  configure_stdio()
   parser = argparse.ArgumentParser(description="Generate bioactivity visualizer card.")
   parser.add_argument("--activity_json", type=str, required=True, help="Path to activity JSON")
-  parser.add_argument("--output_html", type=str, required=True, help="Path to output HTML")
+  parser.add_argument("--output_html", type=non_empty_str, required=True, help="Path to output HTML")
   args = parser.parse_args()
 
-  if not args.activity_json.strip() or not os.path.isfile(args.activity_json):
-    parser.error(f"--activity_json file not found: {args.activity_json!r}")
-  if not args.output_html.strip():
-    parser.error("--output_html must be non-empty")
-
-  try:
-    with open(args.activity_json, "r", encoding="utf-8") as f:
-      data = json.load(f)
-  except json.JSONDecodeError as e:
-    parser.error(f"--activity_json is not valid JSON: {e}")
-  if not isinstance(data, dict):
-    parser.error(f"--activity_json must contain a JSON object, got {type(data).__name__}")
-
-  html_out = render_bioactivity_card(data)
-  out_dir = os.path.dirname(args.output_html)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
-  with open(args.output_html, "w", encoding="utf-8") as f:
-    f.write(html_out)
+  data = load_json_object_cli(parser, args.activity_json, "--activity_json")
+  assert data is not None
+  write_text_file(args.output_html, render_bioactivity_card(data))
   print(f"Generated bioactivity visualization card at {args.output_html}")
 
 

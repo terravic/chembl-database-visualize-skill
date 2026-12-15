@@ -23,6 +23,8 @@ offline mock mode (--mock) using synthetic fixtures.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import gzip
 import json
 import math
 import os
@@ -33,6 +35,15 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from _common import (
+    configure_stdio,
+    get_project_root,
+    int_range,
+    non_empty_str,
+    parse_finite_float,
+    to_relative_path,
+)
 
 BASE_URL = "https://www.ebi.ac.uk/chembl/api/data"
 _LICENSE_NOTICE = (
@@ -95,37 +106,6 @@ UNIT_CONVERSION_TO_NM = {
 }
 
 
-def _configure_stdio() -> None:
-  """Prevent UnicodeEncodeError on non-UTF-8 consoles (e.g. Windows cp1252)."""
-  for stream in (sys.stdout, sys.stderr):
-    if hasattr(stream, "reconfigure"):
-      try:
-        stream.reconfigure(errors="replace")
-      except Exception:
-        pass
-
-
-def _int_range(min_val: int, max_val: int | None = None):
-  """Create an argparse type validator enforcing inclusive integer bounds."""
-  def _validate(raw: str) -> int:
-    try:
-      val = int(raw)
-    except ValueError as e:
-      raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from e
-    if val < min_val or (max_val is not None and val > max_val):
-      bound = f"{min_val}..{max_val}" if max_val is not None else f">= {min_val}"
-      raise argparse.ArgumentTypeError(f"value {val} out of allowed range ({bound})")
-    return val
-  return _validate
-
-
-def _non_empty_str(raw: str) -> str:
-  """Argparse validator rejecting empty or whitespace-only strings."""
-  if not raw or not raw.strip():
-    raise argparse.ArgumentTypeError("value must be a non-empty string")
-  return raw
-
-
 class StandardHttpClient:
   """Built-in polite HTTP client using standard library urllib."""
 
@@ -158,23 +138,25 @@ class StandardHttpClient:
                   "chembl-database-visualize/1.0.0 (Automated Scientific Agent)"
               ),
               "Accept": "*/*",
+              "Accept-Encoding": "gzip",
           },
       )
       try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-          return resp.read()
+          data = resp.read()
+          if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+            data = gzip.decompress(data)
+          return data
       except urllib.error.HTTPError as e:
-        try:
+        with contextlib.closing(e):
           if e.code in (429, 503) and attempt < max_retries:
             sleep_time = base_backoff * (2**attempt) + random.uniform(0.1, 0.5)
             time.sleep(sleep_time)
             continue
-          body = e.read() if hasattr(e, "read") else b""
+          body = e.read(1024) if hasattr(e, "read") else b""
           raise RuntimeError(
               f"HTTP error {e.code}: {e.reason} ({body.decode('utf-8', errors='replace')[:200]})"
           ) from e
-        finally:
-          e.close()
       except (urllib.error.URLError, TimeoutError, OSError) as e:
         if attempt < max_retries:
           time.sleep(base_backoff * (2**attempt))
@@ -183,7 +165,7 @@ class StandardHttpClient:
     raise RuntimeError(f"Max retries exceeded for {url}")
 
 
-# Initialize client: use polite_http if available, otherwise StandardHttpClient
+# Prefer internal polite_http when installed; fall back to stdlib urllib for standalone runs.
 try:
   from polite_http import http_client
   _CLIENT = http_client.HttpClient(BASE_URL, qps=5.0)
@@ -193,46 +175,42 @@ except Exception:
 
 def _get_project_root() -> str:
   """Resolve project root directory."""
-  script_dir = os.path.dirname(os.path.abspath(__file__))
-  return os.path.dirname(script_dir)
+  return get_project_root()
 
 
 def _load_sample_fixture(filename: str) -> Any:
   """Load a synthetic fixture file from sample_data/ or assets/."""
   root = _get_project_root()
-  candidates = [
+  candidates = (
       os.path.join(root, "sample_data", filename),
       os.path.join(root, "assets", filename),
-      os.path.join(root, "skills", "chembl_database_visualize", "sample_data", filename),
-  ]
+  )
   for path in candidates:
-    if os.path.exists(path):
+    try:
       if filename.endswith(".json"):
         with open(path, "r", encoding="utf-8") as f:
           return json.load(f)
-      else:
-        with open(path, "rb") as f:
-          return f.read()
+      with open(path, "rb") as f:
+        return f.read()
+    except FileNotFoundError:
+      continue
   return None
 
 
 def _to_relative_path(path: str) -> str:
   """Convert path inside project root to a relative path."""
-  try:
-    root = os.path.abspath(_get_project_root())
-    abs_p = os.path.abspath(path)
-    if os.path.commonpath([abs_p, root]) == root:
-      rel = os.path.relpath(abs_p, root)
-      return f"./{rel}" if not rel.startswith((".", "/")) else rel
-  except (ValueError, OSError):
-    pass
-  return path
+  return to_relative_path(path, root=_get_project_root())
 
 
 def _fail_error(result: dict[str, Any]) -> None:
   """Emit structured JSON error to stderr and exit non-zero."""
   print(json.dumps(result, indent=2), file=sys.stderr)
   sys.exit(1)
+
+
+def _append_query_params(url: str, params: list[tuple[str, Any]]) -> str:
+  """Append URL-encoded query parameters when non-empty."""
+  return f"{url}?{urllib.parse.urlencode(params)}" if params else url
 
 
 def _write_json(data: Any, output_path: str) -> None:
@@ -243,14 +221,20 @@ def _write_json(data: Any, output_path: str) -> None:
   if out_dir:
     os.makedirs(out_dir, exist_ok=True)
 
-  if isinstance(data, dict):
-    data["_license_notice"] = (
-        "Data from the ChEMBL Database. Please review the licensing terms at"
-        " https://www.ebi.ac.uk/chembl/"
-    )
+  payload = (
+      {
+          **data,
+          "_license_notice": (
+              "Data from the ChEMBL Database. Please review the licensing terms at"
+              " https://www.ebi.ac.uk/chembl/"
+          ),
+      }
+      if isinstance(data, dict)
+      else data
+  )
 
   with open(output_path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2)
+    json.dump(payload, f, indent=2)
     f.write("\n")
 
   print(
@@ -266,28 +250,43 @@ def _write_json(data: Any, output_path: str) -> None:
   )
 
 
+def _write_binary_file(output_path: str, content: bytes, message: str) -> dict[str, Any]:
+  """Write binary bytes to output_path (creating parent dirs) and return status payload."""
+  out_dir = os.path.dirname(output_path)
+  if out_dir:
+    os.makedirs(out_dir, exist_ok=True)
+  with open(output_path, "wb") as f:
+    f.write(content)
+  return {
+      "status": "success",
+      "message": message,
+      "size_bytes": len(content),
+      "license_notice": _LICENSE_NOTICE,
+  }
+
+
+def normalize_value_to_nm(raw_val: Any, raw_units: str | None) -> float | None:
+  """Convert a finite molar concentration value to nM (case-sensitive units)."""
+  factor = UNIT_CONVERSION_TO_NM.get((raw_units or "").strip())
+  if factor is None:
+    return None
+  val_float = parse_finite_float(raw_val)
+  if val_float is None:
+    return None
+  norm_nm = val_float * factor
+  return round(norm_nm, 4) if math.isfinite(norm_nm) else None
+
+
 def _normalize_activity_records(data: dict[str, Any]) -> dict[str, Any]:
   """Normalize molar concentration activity values to nM (case-sensitive)."""
   activities = data.get("activities")
   if not isinstance(activities, list):
     return data
   for act in activities:
-    if not isinstance(act, dict):
-      continue
-    std_val = act.get("standard_value")
-    std_units = (act.get("standard_units") or "").strip()
-    if std_val is not None:
-      try:
-        val_float = float(std_val)
-        if math.isfinite(val_float) and std_units in UNIT_CONVERSION_TO_NM:
-          norm_nm = val_float * UNIT_CONVERSION_TO_NM[std_units]
-          act["normalized_value_nM"] = round(norm_nm, 4) if math.isfinite(norm_nm) else None
-        else:
-          act["normalized_value_nM"] = None
-      except (ValueError, TypeError):
-        act["normalized_value_nM"] = None
-    else:
-      act["normalized_value_nM"] = None
+    if isinstance(act, dict):
+      act["normalized_value_nM"] = normalize_value_to_nm(
+          act.get("standard_value"), act.get("standard_units")
+      )
   return data
 
 
@@ -309,17 +308,9 @@ def _download_binary(url: str, output_path: str) -> dict[str, Any]:
   """Download binary content from url and save to output_path."""
   try:
     content = _CLIENT.fetch_bytes(url)
-    out_dir = os.path.dirname(output_path)
-    if out_dir:
-      os.makedirs(out_dir, exist_ok=True)
-    with open(output_path, "wb") as f:
-      f.write(content)
-    return {
-        "status": "success",
-        "message": f"Saved to {_to_relative_path(output_path)}",
-        "size_bytes": len(content),
-        "license_notice": _LICENSE_NOTICE,
-    }
+    return _write_binary_file(
+        output_path, content, f"Saved to {_to_relative_path(output_path)}"
+    )
   except Exception as e:
     return {"status": "error", "message": f"Download failed: {e}"}
 
@@ -369,9 +360,7 @@ def _build_url(
       k, v = f.split("=", 1)
       params.append((k.strip(), v))
 
-  if params:
-    url += "?" + urllib.parse.urlencode(params)
-  return url
+  return _append_query_params(url, params)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -381,11 +370,9 @@ def cmd_status(args: argparse.Namespace) -> None:
         "status": "UP",
         "chembl_release": "ChEMBL_34",
         "mock": True,
-        "_license_notice": _LICENSE_NOTICE,
     }
   else:
-    url = f"{BASE_URL}/status.json"
-    result = _make_request(url)
+    result = _make_request(f"{BASE_URL}/status.json")
   if isinstance(result, dict) and result.get("status") == "error":
     _fail_error(result)
   _write_json(result, args.output)
@@ -425,69 +412,78 @@ def cmd_generic(args: argparse.Namespace) -> None:
   _write_json(result, args.output)
 
 
+def _mock_molecule(args: argparse.Namespace, cid: str) -> dict[str, Any]:
+  """Synthesize or load mock response for the molecule endpoint."""
+  search_q = getattr(args, "search", None)
+  if search_q:
+    q_lower = search_q.lower()
+    mol = (
+        _load_sample_fixture("chembl25_aspirin.json")
+        if ("aspirin" in q_lower or "chembl25" in q_lower)
+        else None
+    )
+    if not mol:
+      mol = {
+          "molecule_chembl_id": "CHEMBL_SEARCH_1",
+          "pref_name": search_q.upper(),
+          "max_phase": 2,
+          "molecule_structures": {
+              "canonical_smiles": "c1ccccc1",
+              "standard_inchi_key": "UHOVQNZJYSORNB-UHFFFAOYSA-N",
+          },
+          "molecule_properties": {
+              "full_mwt": 78.11,
+              "full_molformula": "C6H6",
+              "alogp": 1.69,
+              "hbd": 0,
+              "hba": 0,
+              "psa": 0.0,
+              "rtb": 0,
+              "num_ro5_violations": 0,
+          },
+      }
+    return {
+        "molecules": [mol],
+        "page_meta": {
+            "limit": args.limit if args.limit is not None else 5,
+            "offset": args.offset if args.offset is not None else 0,
+            "total_count": 1,
+        },
+    }
+
+  if cid == "CHEMBL25" or not cid:
+    fixture = _load_sample_fixture("chembl25_aspirin.json")
+    if fixture:
+      return fixture
+
+  return {
+      "molecule_chembl_id": cid or "CHEMBL_MOCK_1",
+      "pref_name": f"SYNTHETIC COMPOUND {cid}",
+      "max_phase": 2,
+      "molecule_structures": {
+          "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O",
+          "standard_inchi_key": "MOCK-INCHIKEY-SYNTHETIC",
+      },
+      "molecule_properties": {
+          "full_mwt": 320.4,
+          "alogp": 2.5,
+          "hbd": 2,
+          "hba": 4,
+          "psa": 65.0,
+          "rtb": 3,
+          "num_ro5_violations": 0,
+          "ro5_violations": 0,
+      },
+  }
+
+
 def _handle_generic_mock(args: argparse.Namespace) -> dict[str, Any]:
   """Synthesize or load mock response for generic endpoints."""
   cmd = args.command
   cid = (args.id or "").upper()
 
   if cmd == "molecule":
-    search_q = getattr(args, "search", None)
-    if search_q:
-      if "aspirin" in search_q.lower() or "chembl25" in search_q.lower():
-        mol = _load_sample_fixture("chembl25_aspirin.json")
-      else:
-        mol = None
-      if not mol:
-        mol = {
-            "molecule_chembl_id": "CHEMBL_SEARCH_1",
-            "pref_name": search_q.upper(),
-            "max_phase": 2,
-            "molecule_structures": {
-                "canonical_smiles": "c1ccccc1",
-                "standard_inchi_key": "UHOVQNZJYSORNB-UHFFFAOYSA-N",
-            },
-            "molecule_properties": {
-                "full_mwt": 78.11,
-                "full_molformula": "C6H6",
-                "alogp": 1.69,
-                "hbd": 0,
-                "hba": 0,
-                "psa": 0.0,
-                "rtb": 0,
-                "num_ro5_violations": 0,
-            },
-        }
-      return {
-          "molecules": [mol],
-          "page_meta": {
-              "limit": args.limit if args.limit is not None else 5,
-              "offset": args.offset if args.offset is not None else 0,
-              "total_count": 1,
-          },
-      }
-    if cid == "CHEMBL25" or not cid:
-      fixture = _load_sample_fixture("chembl25_aspirin.json")
-      if fixture:
-        return fixture
-    return {
-        "molecule_chembl_id": cid or "CHEMBL_MOCK_1",
-        "pref_name": f"SYNTHETIC COMPOUND {cid}",
-        "max_phase": 2,
-        "molecule_structures": {
-            "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O",
-            "standard_inchi_key": "MOCK-INCHIKEY-SYNTHETIC",
-        },
-        "molecule_properties": {
-            "full_mwt": 320.4,
-            "alogp": 2.5,
-            "hbd": 2,
-            "hba": 4,
-            "psa": 65.0,
-            "rtb": 3,
-            "num_ro5_violations": 0,
-            "ro5_violations": 0,
-        },
-    }
+    return _mock_molecule(args, cid)
 
   if cmd == "activity":
     fixture = _load_sample_fixture("egfr_activities.json")
@@ -563,77 +559,63 @@ def _handle_generic_mock(args: argparse.Namespace) -> dict[str, Any]:
   }
 
 
-def cmd_similarity(args: argparse.Namespace) -> None:
-  """Run server-side similarity search by SMILES."""
+def _run_smiles_search(args: argparse.Namespace, endpoint_path: str) -> None:
+  """Execute a SMILES-based search (similarity or substructure) and write output JSON."""
   if getattr(args, "mock", False):
-    fixture = _load_sample_fixture("similarity_aspirin.json")
-    result = fixture if fixture else {"molecules": [], "page_meta": {"total_count": 0}}
+    result = _load_sample_fixture("similarity_aspirin.json") or {
+        "molecules": [],
+        "page_meta": {"total_count": 0},
+    }
   else:
-    smiles_encoded = urllib.parse.quote(args.smiles, safe="")
-    url = f"{BASE_URL}/similarity/{smiles_encoded}/{args.similarity}.json"
     params: list[tuple[str, Any]] = []
     if args.limit is not None:
       params.append(("limit", args.limit))
     if args.offset is not None:
       params.append(("offset", args.offset))
-    if params:
-      url += "?" + urllib.parse.urlencode(params)
+    url = _append_query_params(f"{BASE_URL}/{endpoint_path}", params)
     result = _make_request(url)
   if isinstance(result, dict) and result.get("status") == "error":
     _fail_error(result)
   _write_json(result, args.output)
+
+
+def cmd_similarity(args: argparse.Namespace) -> None:
+  """Run server-side similarity search by SMILES."""
+  smiles_encoded = urllib.parse.quote(args.smiles, safe="")
+  _run_smiles_search(args, f"similarity/{smiles_encoded}/{args.similarity}.json")
 
 
 def cmd_substructure(args: argparse.Namespace) -> None:
   """Run server-side substructure search by SMILES."""
-  if getattr(args, "mock", False):
-    fixture = _load_sample_fixture("similarity_aspirin.json")
-    result = fixture if fixture else {"molecules": [], "page_meta": {"total_count": 0}}
-  else:
-    smiles_encoded = urllib.parse.quote(args.smiles, safe="")
-    url = f"{BASE_URL}/substructure/{smiles_encoded}.json"
-    params: list[tuple[str, Any]] = []
-    if args.limit is not None:
-      params.append(("limit", args.limit))
-    if args.offset is not None:
-      params.append(("offset", args.offset))
-    if params:
-      url += "?" + urllib.parse.urlencode(params)
-    result = _make_request(url)
-  if isinstance(result, dict) and result.get("status") == "error":
+  smiles_encoded = urllib.parse.quote(args.smiles, safe="")
+  _run_smiles_search(args, f"substructure/{smiles_encoded}.json")
+
+
+def _emit_binary_result(result: dict[str, Any]) -> None:
+  """Fail closed on binary download error, else emit JSON summary."""
+  if result.get("status") == "error":
     _fail_error(result)
-  _write_json(result, args.output)
+  print(json.dumps(result, indent=2))
 
 
 def cmd_image(args: argparse.Namespace) -> None:
   """Download compound 2D structure image."""
   if not args.output or not args.output.strip():
     _fail_error({"status": "error", "message": "--output path must be non-empty"})
-  out_dir = os.path.dirname(args.output)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
 
   if getattr(args, "mock", False):
     fixture_bytes = (
-        _load_sample_fixture("chembl25_aspirin.svg")
-        if args.id.upper() == "CHEMBL25"
-        else None
+        (_load_sample_fixture("chembl25_aspirin.svg") if args.id.upper() == "CHEMBL25" else None)
+        or _load_sample_fixture("structure_fallback.svg")
+        or b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='50'>Structure</text></svg>"
     )
-    if not fixture_bytes:
-      fixture_bytes = _load_sample_fixture("structure_fallback.svg")
-    if not fixture_bytes:
-      fixture_bytes = b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='50'>Structure</text></svg>"
-    with open(args.output, "wb") as f:
-      f.write(fixture_bytes)
-    result = {
-        "status": "success",
-        "message": f"Saved mock image to {_to_relative_path(args.output)}",
-        "size_bytes": len(fixture_bytes),
-        "license_notice": _LICENSE_NOTICE,
-    }
+    result = _write_binary_file(
+        args.output,
+        fixture_bytes,
+        f"Saved mock image to {_to_relative_path(args.output)}",
+    )
   else:
     encoded_id = urllib.parse.quote(args.id, safe="")
-    url = f"{BASE_URL}/image/{encoded_id}"
     params: list[tuple[str, Any]] = []
     if args.dimensions is not None:
       params.append(("dimensions", args.dimensions))
@@ -641,13 +623,10 @@ def cmd_image(args: argparse.Namespace) -> None:
       params.append(("engine", args.engine))
     if args.img_format:
       params.append(("format", args.img_format))
-    if params:
-      url += "?" + urllib.parse.urlencode(params)
+    url = _append_query_params(f"{BASE_URL}/image/{encoded_id}", params)
     result = _download_binary(url, args.output)
 
-  if result.get("status") == "error":
-    _fail_error(result)
-  print(json.dumps(result, indent=2))
+  _emit_binary_result(result)
 
 
 def cmd_molecule_download(args: argparse.Namespace) -> None:
@@ -659,35 +638,56 @@ def cmd_molecule_download(args: argparse.Namespace) -> None:
   if not args.output or not args.output.strip():
     _fail_error({"status": "error", "message": "--output path must be non-empty"})
 
-  output = args.output
-  out_dir = os.path.dirname(output)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
-
   if getattr(args, "mock", False):
     fixture_bytes = (
-        _load_sample_fixture("chembl25_aspirin.sdf")
-        if chembl_id.upper() == "CHEMBL25"
-        else None
+        (_load_sample_fixture("chembl25_aspirin.sdf") if chembl_id.upper() == "CHEMBL25" else None)
+        or f"{chembl_id}\nMock 3D\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n$$$$\n".encode("utf-8")
     )
-    if not fixture_bytes:
-      fixture_bytes = f"{chembl_id}\nMock 3D\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n$$$$\n".encode("utf-8")
-    with open(output, "wb") as f:
-      f.write(fixture_bytes)
-    result = {
-        "status": "success",
-        "message": f"Saved mock {fmt.upper()} to {_to_relative_path(output)}",
-        "size_bytes": len(fixture_bytes),
-        "license_notice": _LICENSE_NOTICE,
-    }
+    result = _write_binary_file(
+        args.output,
+        fixture_bytes,
+        f"Saved mock {fmt.upper()} to {_to_relative_path(args.output)}",
+    )
   else:
     encoded_id = urllib.parse.quote(chembl_id, safe="")
     url = f"{BASE_URL}/molecule/{encoded_id}.{fmt}"
-    result = _download_binary(url, output)
+    result = _download_binary(url, args.output)
 
-  if result.get("status") == "error":
-    _fail_error(result)
-  print(json.dumps(result, indent=2))
+  _emit_binary_result(result)
+
+
+def _add_pagination_args(parser: argparse.ArgumentParser) -> None:
+  """Add --limit and --offset arguments to a subparser."""
+  parser.add_argument(
+      "--limit",
+      type=int_range(1),
+      default=5,
+      help="Max results to return (default: 5, >= 1)",
+  )
+  parser.add_argument(
+      "--offset",
+      type=int_range(0),
+      default=None,
+      help="Pagination offset (>= 0)",
+  )
+
+
+def _add_output_mock_args(
+    parser: argparse.ArgumentParser,
+    output_help: str = "Output JSON file path (required)",
+) -> None:
+  """Add --output and --mock arguments to a subparser."""
+  parser.add_argument(
+      "--output",
+      type=non_empty_str,
+      required=True,
+      help=output_help,
+  )
+  parser.add_argument(
+      "--mock",
+      action="store_true",
+      help="Enable offline synthetic mock execution",
+  )
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -703,35 +703,14 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
       type=str,
       help="Free-text search query (only for searchable endpoints)",
   )
-  parser.add_argument(
-      "--limit",
-      type=_int_range(1),
-      default=5,
-      help="Max results to return (default: 5, >= 1)",
-  )
-  parser.add_argument(
-      "--offset",
-      type=_int_range(0),
-      default=None,
-      help="Pagination offset (>= 0)",
-  )
+  _add_pagination_args(parser)
   parser.add_argument(
       "--filter",
       type=str,
       nargs="*",
       help="Filter as KEY=VALUE pairs",
   )
-  parser.add_argument(
-      "--output",
-      type=_non_empty_str,
-      required=True,
-      help="Output JSON file path (required)",
-  )
-  parser.add_argument(
-      "--mock",
-      action="store_true",
-      help="Enable offline synthetic mock execution",
-  )
+  _add_output_mock_args(parser)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -770,81 +749,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_generic)
 
   sp_status = subparsers.add_parser("status", help="Check ChEMBL API status")
-  sp_status.add_argument(
-      "--output",
-      type=_non_empty_str,
-      required=True,
-      help="Output JSON file path (required)",
-  )
-  sp_status.add_argument(
-      "--mock",
-      action="store_true",
-      help="Enable offline synthetic mock execution",
-  )
+  _add_output_mock_args(sp_status)
   sp_status.set_defaults(func=cmd_status)
 
   sp_sim = subparsers.add_parser(
       "similarity", help="Server-side similarity search by SMILES"
   )
-  sp_sim.add_argument("--smiles", type=_non_empty_str, required=True, help="SMILES string")
+  sp_sim.add_argument("--smiles", type=non_empty_str, required=True, help="SMILES string")
   sp_sim.add_argument(
       "--similarity",
-      type=_int_range(0, 100),
+      type=int_range(0, 100),
       required=True,
       help="Similarity threshold (0-100)",
   )
-  sp_sim.add_argument(
-      "--limit",
-      type=_int_range(1),
-      default=5,
-      help="Max results (default: 5, >= 1)",
-  )
-  sp_sim.add_argument(
-      "--offset",
-      type=_int_range(0),
-      default=None,
-      help="Pagination offset (>= 0)",
-  )
-  sp_sim.add_argument(
-      "--output",
-      type=_non_empty_str,
-      required=True,
-      help="Output JSON file path (required)",
-  )
-  sp_sim.add_argument(
-      "--mock",
-      action="store_true",
-      help="Enable offline synthetic mock execution",
-  )
+  _add_pagination_args(sp_sim)
+  _add_output_mock_args(sp_sim)
   sp_sim.set_defaults(func=cmd_similarity)
 
   sp_sub = subparsers.add_parser(
       "substructure", help="Server-side substructure search by SMILES"
   )
-  sp_sub.add_argument("--smiles", type=_non_empty_str, required=True, help="SMILES string")
-  sp_sub.add_argument(
-      "--limit",
-      type=_int_range(1),
-      default=5,
-      help="Max results (default: 5, >= 1)",
-  )
-  sp_sub.add_argument(
-      "--offset",
-      type=_int_range(0),
-      default=None,
-      help="Pagination offset (>= 0)",
-  )
-  sp_sub.add_argument(
-      "--output",
-      type=_non_empty_str,
-      required=True,
-      help="Output JSON file path (required)",
-  )
-  sp_sub.add_argument(
-      "--mock",
-      action="store_true",
-      help="Enable offline synthetic mock execution",
-  )
+  sp_sub.add_argument("--smiles", type=non_empty_str, required=True, help="SMILES string")
+  _add_pagination_args(sp_sub)
+  _add_output_mock_args(sp_sub)
   sp_sub.set_defaults(func=cmd_substructure)
 
   sp_img = subparsers.add_parser(
@@ -852,19 +779,13 @@ def build_parser() -> argparse.ArgumentParser:
   )
   sp_img.add_argument(
       "--id",
-      type=_non_empty_str,
+      type=non_empty_str,
       required=True,
       help="ChEMBL ID or InChI Key",
   )
   sp_img.add_argument(
-      "--output",
-      type=_non_empty_str,
-      required=True,
-      help="Output file path",
-  )
-  sp_img.add_argument(
       "--dimensions",
-      type=_int_range(1, 500),
+      type=int_range(1, 500),
       help="Image size in pixels (1-500, default 500)",
   )
   sp_img.add_argument(
@@ -880,18 +801,14 @@ def build_parser() -> argparse.ArgumentParser:
       default=None,
       help="Image format: svg (default) or png",
   )
-  sp_img.add_argument(
-      "--mock",
-      action="store_true",
-      help="Enable offline synthetic mock execution",
-  )
+  _add_output_mock_args(sp_img, output_help="Output file path")
   sp_img.set_defaults(func=cmd_image)
 
   return parser
 
 
 def main() -> None:
-  _configure_stdio()
+  configure_stdio()
   main_parser = build_parser()
   main_args = main_parser.parse_args()
 
