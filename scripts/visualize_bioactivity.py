@@ -21,19 +21,36 @@ target affinity comparisons, and filterable monospace data tables.
 from __future__ import annotations
 
 import argparse
+import bisect
 import html
 import math
-import statistics
 from typing import Any
 
 from _common import (
+    COLOR_AMBER,
+    COLOR_EMERALD,
+    COLOR_INDIGO,
+    COLOR_ROSE,
+    COLOR_TEAL,
     configure_stdio,
     load_json_object_cli,
     non_empty_str,
+    normalize_value_to_nm,
     parse_finite_float,
+    render_zoom_controls,
     write_text_file,
 )
-from chembl_api import normalize_value_to_nm
+
+_HIGH_POTENCY_NM = 100.0
+_INACTIVE_THRESHOLD_NM = 10000.0
+_MAX_TABLE_ROWS = 50
+_HIST_BIN_MIN = 3.0
+_HIST_BIN_MAX = 11.0
+_HIST_NUM_BINS = 8
+_HIST_BIN_WIDTH = (_HIST_BIN_MAX - _HIST_BIN_MIN) / _HIST_NUM_BINS
+_HIST_INTERNAL_EDGES = tuple(
+    _HIST_BIN_MIN + i * _HIST_BIN_WIDTH for i in range(1, _HIST_NUM_BINS)
+)
 
 
 def calculate_pic50(normalized_val_nm: float | None) -> float | None:
@@ -56,11 +73,20 @@ def _classify_potency(std_val: float | None) -> tuple[str, str | None]:
   """Map a positive nM concentration to (tier_label, bucket_key)."""
   if std_val is None or std_val <= 0.0:
     return "Unclassified", None
-  if std_val < 100.0:
+  if std_val < _HIGH_POTENCY_NM:
     return "High (<100 nM)", "high"
-  if std_val <= 10000.0:
+  if std_val <= _INACTIVE_THRESHOLD_NM:
     return "Moderate (100-10,000 nM)", "moderate"
   return "Low (>10,000 nM)", "weak"
+
+
+def _sorted_median(sorted_vals: list[float]) -> float:
+  """Return median of a non-empty sorted list in O(1) without re-sorting."""
+  n = len(sorted_vals)
+  mid = n >> 1
+  if n & 1:
+    return sorted_vals[mid]
+  return (sorted_vals[mid - 1] + sorted_vals[mid]) * 0.5
 
 
 def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
@@ -70,13 +96,13 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
   potency_counts = {"high": 0, "moderate": 0, "weak": 0}
   target_affinities: dict[str, list[float]] = {}
 
-  for rec in (raw_activities or []):
+  for rec in (raw_activities or ()):
     if not isinstance(rec, dict):
       continue
     std_val = _extract_normalized_nm(rec)
     pic50 = parse_finite_float(rec.get("pchembl_value"))
-    if pic50 is None:
-      pic50 = calculate_pic50(std_val)
+    if pic50 is None and std_val is not None and std_val > 0.0:
+      pic50 = round(9.0 - math.log10(std_val), 2)
 
     tier, bucket = _classify_potency(std_val)
     if bucket is not None:
@@ -93,7 +119,7 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
         "normalized_value_nM": std_val,
         "pIC50": pic50,
         "potency_tier": tier,
-        "is_inactive_anomaly": bool(std_val is not None and std_val > 10000.0),
+        "is_inactive_anomaly": bucket == "weak",
         "document_chembl_id": rec.get("document_chembl_id") or "N/A",
     }
     processed.append(item)
@@ -108,7 +134,7 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
         "count": len(pic50_values),
         "min": pic50_values[0],
         "max": pic50_values[-1],
-        "median": round(float(statistics.median(pic50_values)), 2),
+        "median": round(_sorted_median(pic50_values), 2),
     }
   else:
     stats = {"count": 0, "min": 0.0, "max": 0.0, "median": 0.0}
@@ -122,19 +148,56 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
   }
 
 
-def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: int = 230) -> str:
-  """Generate an SVG histogram of pIC50 values."""
-  bin_min, bin_max = 3.0, 11.0
-  num_bins = 8
-  bin_width = (bin_max - bin_min) / num_bins
-  bins = [0] * num_bins
-  finite_count = 0
+def _bin_pic50_values(
+    pic50_values: list[float] | None,
+    *,
+    presorted_finite: bool = False,
+) -> tuple[list[int], int]:
+  """Bucket pIC50 values into fixed bins; uses O(k log n) bisect when presorted."""
+  if not pic50_values:
+    return [0] * _HIST_NUM_BINS, 0
 
-  for v in (pic50_values or ()):
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-      idx = max(0, min(num_bins - 1, int((float(v) - bin_min) / bin_width)))
+  if presorted_finite:
+    bins: list[int] = []
+    prev = 0
+    for edge in _HIST_INTERNAL_EDGES:
+      pos = bisect.bisect_left(pic50_values, edge, prev)
+      bins.append(pos - prev)
+      prev = pos
+    bins.append(len(pic50_values) - prev)
+    return bins, len(pic50_values)
+
+  bins = [0] * _HIST_NUM_BINS
+  finite_count = 0
+  for v in pic50_values:
+    fv = parse_finite_float(v)
+    if fv is not None:
+      idx = max(0, min(_HIST_NUM_BINS - 1, int((fv - _HIST_BIN_MIN) / _HIST_BIN_WIDTH)))
       bins[idx] += 1
       finite_count += 1
+  return bins, finite_count
+
+
+def _pic50_bar_color(mid_bin: float) -> str:
+  """Return palette hex color for a histogram bin midpoint."""
+  if mid_bin >= 8.0:
+    return COLOR_EMERALD
+  if mid_bin >= 7.0:
+    return COLOR_TEAL
+  if mid_bin >= 5.0:
+    return COLOR_AMBER
+  return COLOR_ROSE
+
+
+def generate_histogram_svg(
+    pic50_values: list[float],
+    width: int = 420,
+    height: int = 230,
+    *,
+    _presorted_finite: bool = False,
+) -> str:
+  """Generate an SVG histogram of pIC50 values."""
+  bins, finite_count = _bin_pic50_values(pic50_values, presorted_finite=_presorted_finite)
 
   if finite_count == 0:
     return f"""<svg viewBox="0 0 {width} {height}" width="100%" height="100%">
@@ -150,14 +213,12 @@ def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: 
 
   plot_w = width - margin_left - margin_right
   plot_h = height - margin_top - margin_bottom
-  bar_w = plot_w / num_bins
+  bar_w = plot_w / _HIST_NUM_BINS
 
-  grid_lines = []
-  for frac in (0.25, 0.5, 0.75, 1.0):
-    gy = margin_top + plot_h * (1.0 - frac)
-    grid_lines.append(
-        f'<line x1="{margin_left}" y1="{gy:.1f}" x2="{width - margin_right}" y2="{gy:.1f}" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/>'
-    )
+  grid_lines = [
+      f'<line x1="{margin_left}" y1="{margin_top + plot_h * (1.0 - frac):.1f}" x2="{width - margin_right}" y2="{margin_top + plot_h * (1.0 - frac):.1f}" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/>'
+      for frac in (0.25, 0.5, 0.75, 1.0)
+  ]
 
   svg_bars = []
   svg_labels = []
@@ -167,16 +228,7 @@ def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: 
     bw = max(2, bar_w - 8)
     bh = (count / max_count) * (plot_h - 10)
     y = margin_top + plot_h - bh
-
-    mid_bin = bin_min + (i + 0.5) * bin_width
-    if mid_bin >= 8.0:
-      fill_color = "#059669"
-    elif mid_bin >= 7.0:
-      fill_color = "#0D9488"
-    elif mid_bin >= 5.0:
-      fill_color = "#D97706"
-    else:
-      fill_color = "#E11D48"
+    fill_color = _pic50_bar_color(_HIST_BIN_MIN + (i + 0.5) * _HIST_BIN_WIDTH)
 
     svg_bars.append(
         f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="{fill_color}" rx="3"/>'
@@ -187,12 +239,12 @@ def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: 
       )
 
     lbl_x = margin_left + i * bar_w + bar_w / 2
-    lbl_text = f"{bin_min + i * bin_width:.0f}"
+    lbl_text = f"{_HIST_BIN_MIN + i * _HIST_BIN_WIDTH:.0f}"
     svg_labels.append(
         f'<text x="{lbl_x:.1f}" y="{height - 16}" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--text-secondary, #787774)" text-anchor="middle">{lbl_text}</text>'
     )
 
-  svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" height="100%">
+  return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" height="100%">
   <rect width="{width}" height="{height}" fill="transparent"/>
   {"".join(grid_lines)}
   <line x1="{margin_left}" y1="{margin_top + plot_h}" x2="{width - margin_right}" y2="{margin_top + plot_h}" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1.5"/>
@@ -201,7 +253,32 @@ def generate_histogram_svg(pic50_values: list[float], width: int = 420, height: 
   {"".join(svg_labels)}
   <text x="{width/2}" y="{height - 2}" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--text-secondary, #787774)" text-anchor="middle">-log10 Affinity (pIC50 / pKi)</text>
 </svg>"""
-  return svg
+
+
+def _render_activity_row(record: dict[str, Any]) -> str:
+  """Render a single monospace row for the bioactivity assay table."""
+  val_str = f"{record['normalized_value_nM']:.2f}" if record["normalized_value_nM"] is not None else "N/A"
+  pic50_str = f"{record['pIC50']:.2f}" if record["pIC50"] is not None else "-"
+  if record["is_inactive_anomaly"]:
+    anomaly_cell = '<span class="status-alert alert-critical">&gt;10 &mu;M Threshold</span>'
+    val_color = f"color:{COLOR_ROSE};font-weight:600;"
+  else:
+    anomaly_cell = f'<span class="mono-secondary">{html.escape(record["assay_chembl_id"])}</span>'
+    is_potent = record["pIC50"] is not None and record["pIC50"] >= 7.0
+    val_color = f"color:{COLOR_EMERALD};font-weight:600;" if is_potent else f"color:{COLOR_AMBER};"
+
+  target_name = html.escape(record["target_pref_name"])
+  return (
+      f"""<tr class="table-row">
+          <td class="cell-mono">{html.escape(str(record['activity_id']))}</td>
+          <td class="cell-mono cell-truncate" title="{target_name}">{target_name}</td>
+          <td class="cell-mono mono-secondary">{html.escape(record['target_organism'])}</td>
+          <td class="cell-mono" style="color:{COLOR_INDIGO};font-weight:600;">{html.escape(record['standard_type'])}</td>
+          <td class="cell-mono">{html.escape(record['standard_relation'])} {val_str}</td>
+          <td class="cell-mono" style="{val_color}">{pic50_str}</td>
+          <td class="cell-mono">{anomaly_cell}</td>
+        </tr>"""
+  )
 
 
 def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
@@ -211,39 +288,16 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
   records = processed["records"]
   stats = processed["stats"]
   counts = processed["potency_counts"]
-  hist_svg = generate_histogram_svg(processed["pic50_values"])
+  hist_svg = generate_histogram_svg(processed["pic50_values"], _presorted_finite=True)
 
-  table_rows = []
-  for r in records[:50]:
-    val_str = f"{r['normalized_value_nM']:.2f}" if r["normalized_value_nM"] is not None else "N/A"
-    pic50_str = f"{r['pIC50']:.2f}" if r["pIC50"] is not None else "-"
-    if r["is_inactive_anomaly"]:
-      anomaly_cell = '<span class="status-alert alert-critical">&gt;10 &mu;M Threshold</span>'
-      val_color = "color:#E11D48;font-weight:600;"
-    else:
-      anomaly_cell = f'<span class="mono-secondary">{html.escape(r["assay_chembl_id"])}</span>'
-      is_potent = r["pIC50"] is not None and r["pIC50"] >= 7.0
-      val_color = "color:#059669;font-weight:600;" if is_potent else "color:#D97706;"
-
-    table_rows.append(
-        f"""<tr class="table-row">
-          <td class="cell-mono">{html.escape(str(r['activity_id']))}</td>
-          <td class="cell-mono cell-truncate" title="{html.escape(r['target_pref_name'])}">{html.escape(r['target_pref_name'])}</td>
-          <td class="cell-mono mono-secondary">{html.escape(r['target_organism'])}</td>
-          <td class="cell-mono" style="color:#4F46E5;font-weight:600;">{html.escape(r['standard_type'])}</td>
-          <td class="cell-mono">{html.escape(r['standard_relation'])} {val_str}</td>
-          <td class="cell-mono" style="{val_color}">{pic50_str}</td>
-          <td class="cell-mono">{anomaly_cell}</td>
-        </tr>"""
-    )
-
+  table_rows = [_render_activity_row(rec) for rec in records[:_MAX_TABLE_ROWS]]
   rows_html = (
       "".join(table_rows)
       if table_rows
       else '<tr><td colspan="7" class="empty-table-cell">No bioactivity measurements found</td></tr>'
   )
 
-  card_html = f"""
+  return f"""
 <section class="bento-panel" id="bioactivity-section">
   <div class="bento-header">
     <div class="header-title-group">
@@ -260,7 +314,7 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
   <div class="metric-strip-4">
     <div class="metric-cell">
       <span class="descriptor-label">Assays Screened</span>
-      <span class="metric-big" style="color:#0D9488">{stats['count']}</span>
+      <span class="metric-big" style="color:{COLOR_TEAL}">{stats['count']}</span>
     </div>
     <div class="metric-cell">
       <span class="descriptor-label">Median pIC50</span>
@@ -268,11 +322,11 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
     </div>
     <div class="metric-cell">
       <span class="descriptor-label">Peak Potency (pIC50)</span>
-      <span class="metric-big" style="color:#059669">{stats['max']}</span>
+      <span class="metric-big" style="color:{COLOR_EMERALD}">{stats['max']}</span>
     </div>
     <div class="metric-cell">
       <span class="descriptor-label">Sub-100 nM Hits</span>
-      <span class="metric-big" style="color:#4F46E5">{counts['high']}</span>
+      <span class="metric-big" style="color:{COLOR_INDIGO}">{counts['high']}</span>
     </div>
   </div>
 
@@ -282,22 +336,20 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
       <div class="subcell-toolbar padded-toolbar">
         <h3 class="cell-title">Potency Spread (pIC50)</h3>
         <div class="control-group">
-          <button type="button" id="hist-zoom-in" onclick="zoomView('hist', 1.25)" class="btn-control" title="Zoom In">Zoom In</button>
-          <button type="button" id="hist-zoom-out" onclick="zoomView('hist', 0.8)" class="btn-control" title="Zoom Out">Zoom Out</button>
-          <button type="button" id="hist-reset" onclick="resetView('hist')" class="btn-control" title="Reset View">Reset View</button>
+          {render_zoom_controls("hist")}
         </div>
       </div>
-      <div id="hist-svg-container" class="viz-viewport-hist interactive-viewport" data-zoom-target="hist">
-        <div id="hist-stage" class="zoom-stage">
+      <div id="hist-svg-container" class="viz-viewport-hist">
+        <div id="hist-stage">
           {hist_svg}
         </div>
       </div>
       <div class="viz-legend" style="padding: 8px 16px 12px; margin-top: 0;">
         <div class="viz-legend-inline">
-          <span class="legend-item"><span class="legend-dot" style="background:#059669"></span>&ge;8.0</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#0D9488"></span>7.0&ndash;7.9</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#D97706"></span>5.0&ndash;6.9</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#E11D48"></span>&lt;5.0</span>
+          <span class="legend-item"><span class="legend-dot" style="background:{COLOR_EMERALD}"></span>&ge;8.0</span>
+          <span class="legend-item"><span class="legend-dot" style="background:{COLOR_TEAL}"></span>7.0&ndash;7.9</span>
+          <span class="legend-item"><span class="legend-dot" style="background:{COLOR_AMBER}"></span>5.0&ndash;6.9</span>
+          <span class="legend-item"><span class="legend-dot" style="background:{COLOR_ROSE}"></span>&lt;5.0</span>
         </div>
       </div>
     </div>
@@ -326,7 +378,6 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
   </div>
 </section>
 """
-  return card_html
 
 
 def main() -> None:

@@ -25,7 +25,8 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "scripts"))
 
 import generate_dashboard
 import visualize_bioactivity
@@ -35,6 +36,73 @@ import visualize_similarity
 
 class TestVisualizations(unittest.TestCase):
   """Test suite for analytical and visualization modules."""
+
+  @classmethod
+  def _build_sample_aspirin_dashboard(cls) -> str:
+    sample_dir = os.path.join(PROJECT_ROOT, "sample_data")
+    with open(os.path.join(sample_dir, "chembl25_aspirin.json"), "r", encoding="utf-8") as f:
+      compound_data = json.load(f)
+    with open(os.path.join(sample_dir, "chembl25_aspirin.sdf"), "r", encoding="utf-8") as f:
+      sdf_content = f.read()
+    with open(os.path.join(sample_dir, "chembl25_aspirin.svg"), "r", encoding="utf-8") as f:
+      svg_content = f.read()
+    with open(os.path.join(sample_dir, "egfr_activities.json"), "r", encoding="utf-8") as f:
+      activity_data = json.load(f)
+    with open(os.path.join(sample_dir, "similarity_aspirin.json"), "r", encoding="utf-8") as f:
+      similarity_data = json.load(f)
+
+    return generate_dashboard.build_full_dashboard(
+        title="ASPIRIN (CHEMBL25) - Profile & Analytics",
+        compound_data=compound_data,
+        sdf_content=sdf_content,
+        svg_content=svg_content,
+        activity_data=activity_data,
+        similarity_data=similarity_data,
+    )
+
+  def _assert_icon_only_theme_selector(self, html_content: str, label: str = "dashboard") -> None:
+    """Assert the 3-way Light / Dark / System icon-only theme selector contract."""
+    self.assertNotIn("theme-toggle-btn", html_content)
+    self.assertNotIn("theme-light-label", html_content)
+    self.assertNotIn("theme-dark-label", html_content)
+    self.assertNotIn(">Light Mode<", html_content)
+    self.assertNotIn(">Dark Mode<", html_content)
+
+    selector_match = re.search(
+        r'<div id="themeSelector"[^>]*>(.*?)</div>', html_content, re.S
+    )
+    self.assertIsNotNone(selector_match, f"{label}: missing #themeSelector container")
+    selector_block = selector_match.group(0)
+    self.assertIn('class="theme-selector"', selector_block)
+    self.assertIn('role="group"', selector_block)
+    self.assertIn('aria-label="Color theme"', selector_block)
+    self.assertNotIn("onclick=", selector_block)
+
+    for btn_id, mode, btn_label in (
+        ("themeBtnLight", "light", "Light theme"),
+        ("themeBtnDark", "dark", "Dark theme"),
+        ("themeBtnSystem", "system", "System theme"),
+    ):
+      btn_match = re.search(
+          rf'<button\b[^>]*\bid="{btn_id}"[^>]*>(.*?)</button>',
+          selector_block,
+          re.S,
+      )
+      self.assertIsNotNone(btn_match, f"{label}: missing theme button #{btn_id}")
+      btn_html = btn_match.group(0)
+      self.assertIn(f'data-theme="{mode}"', btn_html)
+      self.assertIn(f'title="{btn_label}"', btn_html)
+      self.assertIn(f'aria-label="{btn_label}"', btn_html)
+      self.assertIn('aria-pressed="false"', btn_html)
+      self.assertIn("<svg ", btn_match.group(1))
+
+    # Strip all tags/SVGs inside #themeSelector to assert zero visible text
+    selector_visible_text = re.sub(r"<[^>]+>", "", selector_match.group(1)).strip()
+    self.assertEqual(
+        selector_visible_text,
+        "",
+        f"{label}: theme selector must be icon-only with zero visible text, got: {selector_visible_text!r}",
+    )
 
   def test_lipinski_evaluation_compliant(self):
     """Verify Ro5 compliance scoring for drug-like molecule."""
@@ -105,6 +173,12 @@ class TestVisualizations(unittest.TestCase):
     # Histogram must not crash on NaN / Inf passed directly
     svg = visualize_bioactivity.generate_histogram_svg([float("nan"), float("inf"), 7.5])
     self.assertIn("<svg", svg)
+    # Presorted bisect fast-path must match validating path across all bin boundaries
+    boundary_vals = sorted([-1.0, 2.5, 3.0, 3.99, 4.0, 4.5, 5.0, 6.99, 7.0, 8.0, 9.99, 10.0, 11.0, 14.2])
+    self.assertEqual(
+        visualize_bioactivity.generate_histogram_svg(boundary_vals, _presorted_finite=True),
+        visualize_bioactivity.generate_histogram_svg(boundary_vals, _presorted_finite=False),
+    )
 
   def test_live_chembl_v34_field_shapes(self):
     """Verify string max_phase='4.0', max_phase=0, None molecule_properties, and float-string hbd."""
@@ -163,9 +237,11 @@ class TestVisualizations(unittest.TestCase):
     self.assertNotIn("onload=\"alert(4)\"", dash)
     self.assertNotIn("<script>alert(5)</script>", dash)
     self.assertNotIn("javascript:alert(6)", dash)
-    # Exactly one executable inline script tag should exist
+    # Exactly two executable inline script tags should exist (anti-FOUC head init + main engine)
     exec_scripts = re.findall(r"<script>(.*?)</script>", dash, re.S)
-    self.assertEqual(len(exec_scripts), 1)
+    self.assertEqual(len(exec_scripts), 2)
+    for script_body in exec_scripts:
+      self.assertNotIn("alert(", script_body)
 
   def test_similarity_gallery_tier_and_heavy_mwt_slider(self):
     """Verify 84.7% uses Amber (<85%) and MW > 800 Da expands slider max dynamically."""
@@ -206,26 +282,7 @@ class TestVisualizations(unittest.TestCase):
 
   def test_dashboard_compiler_design_and_controls(self):
     """Verify interactive dashboard color tokens, node map, theme toggle, and zoom controls."""
-    root_dir = os.path.join(os.path.dirname(__file__), "..")
-    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.json"), "r", encoding="utf-8") as f:
-      compound_data = json.load(f)
-    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.sdf"), "r", encoding="utf-8") as f:
-      sdf_content = f.read()
-    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.svg"), "r", encoding="utf-8") as f:
-      svg_content = f.read()
-    with open(os.path.join(root_dir, "sample_data", "egfr_activities.json"), "r", encoding="utf-8") as f:
-      activity_data = json.load(f)
-    with open(os.path.join(root_dir, "sample_data", "similarity_aspirin.json"), "r", encoding="utf-8") as f:
-      similarity_data = json.load(f)
-
-    dashboard = generate_dashboard.build_full_dashboard(
-        title="ASPIRIN (CHEMBL25) - Profile & Analytics",
-        compound_data=compound_data,
-        sdf_content=sdf_content,
-        svg_content=svg_content,
-        activity_data=activity_data,
-        similarity_data=similarity_data,
-    )
+    dashboard = self._build_sample_aspirin_dashboard()
 
     # Verify relationship node map elements
     self.assertIn("physics-viewport", dashboard)
@@ -234,12 +291,7 @@ class TestVisualizations(unittest.TestCase):
     self.assertNotIn("Physics Graph", dashboard)
     self.assertNotIn("Pause Physics", dashboard)
 
-    # Verify theme toggle
-    self.assertIn("theme-toggle-btn", dashboard)
-    self.assertIn("theme-light-label", dashboard)
-    self.assertIn("theme-dark-label", dashboard)
-    self.assertNotIn(">Light Mode<", dashboard)
-    self.assertNotIn(">Dark Mode<", dashboard)
+    self._assert_icon_only_theme_selector(dashboard, label="compiled dashboard")
 
     # Verify Light & Dark theme color tokens
     for token in ("#FAFAF9", "#FFFFFF", "#E7E5E4", "#1C1917", "#787774", "#0D0E11", "#16171D", "#292A30", "#ECE8E2", "#9A9895"):
@@ -293,44 +345,12 @@ class TestVisualizations(unittest.TestCase):
     if shutil.which("node") is None:
       self.skipTest("node is not installed in this environment")
 
-    root_dir = os.path.join(os.path.dirname(__file__), "..")
-    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.json"), "r", encoding="utf-8") as f:
-      compound_data = json.load(f)
-    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.sdf"), "r", encoding="utf-8") as f:
-      sdf_content = f.read()
-    with open(os.path.join(root_dir, "sample_data", "chembl25_aspirin.svg"), "r", encoding="utf-8") as f:
-      svg_content = f.read()
-    with open(os.path.join(root_dir, "sample_data", "egfr_activities.json"), "r", encoding="utf-8") as f:
-      activity_data = json.load(f)
-    with open(os.path.join(root_dir, "sample_data", "similarity_aspirin.json"), "r", encoding="utf-8") as f:
-      similarity_data = json.load(f)
-
-    html_content = generate_dashboard.build_full_dashboard(
-        title="ASPIRIN (CHEMBL25) - Profile & Analytics",
-        compound_data=compound_data,
-        sdf_content=sdf_content,
-        svg_content=svg_content,
-        activity_data=activity_data,
-        similarity_data=similarity_data,
-    )
+    html_content = self._build_sample_aspirin_dashboard()
 
     scripts = re.findall(r"<script>(.*?)</script>", html_content, re.S)
-    self.assertEqual(len(scripts), 1, "Expected exactly 1 inline executable <script> block")
-    js_code = scripts[0]
+    self.assertEqual(len(scripts), 2, "Expected anti-FOUC init and main inline <script> blocks")
+    init_js, js_code = scripts
 
-    # 1. Verify JS syntax via `node --check`
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
-      tf.write(js_code)
-      js_file = tf.name
-
-    try:
-      check_res = subprocess.run(["node", "--check", js_file], capture_output=True, text=True, check=False)
-      self.assertEqual(check_res.returncode, 0, f"JS syntax error: {check_res.stderr}")
-    finally:
-      if os.path.exists(js_file):
-        os.remove(js_file)
-
-    # 2. Execute JS inside a simulated sandboxed DOM (where localStorage throws SecurityError)
     sdf_match = re.search(r'<script id="sdf-data" type="text/plain">(.*?)</script>', html_content, re.S)
     json_match = re.search(r'<script id="dashboard-data" type="application/json">(.*?)</script>', html_content, re.S)
     self.assertIsNotNone(sdf_match)
@@ -339,10 +359,11 @@ class TestVisualizations(unittest.TestCase):
     harness_js = f"""
     const assert = require('assert');
 
-    function makeEl(id, textContent = '') {{
-      const attrs = {{}};
-      const classes = new Set();
+    function makeEl(id, opts = {{}}) {{
+      const attrs = Object.assign({{}}, opts.attrs || {{}});
+      const classes = new Set(opts.classes || []);
       const children = [];
+      const listeners = {{}};
       const childSvg = {{
         style: {{}},
         setAttribute(k, v) {{ attrs[k] = v; }},
@@ -350,9 +371,9 @@ class TestVisualizations(unittest.TestCase):
       }};
       return {{
         id,
-        textContent,
+        textContent: opts.textContent || '',
         innerHTML: '',
-        value: '',
+        value: opts.value || '',
         style: {{}},
         classList: {{
           toggle(c, force) {{
@@ -369,56 +390,62 @@ class TestVisualizations(unittest.TestCase):
         }},
         setAttribute(k, v) {{ attrs[k] = String(v); }},
         getAttribute(k) {{ return attrs[k]; }},
+        hasAttribute(k) {{ return Object.prototype.hasOwnProperty.call(attrs, k); }},
         appendChild(child) {{ children.push(child); this.firstChild = child; }},
         querySelector(sel) {{ return sel === 'svg' ? childSvg : null; }},
         getBoundingClientRect() {{ return {{ width: 680, height: 310, left: 0, top: 0 }}; }},
-        addEventListener() {{}},
+        addEventListener(ev, fn) {{ (listeners[ev] = listeners[ev] || []).push(fn); }},
+        click() {{ (listeners.click || []).forEach(fn => fn({{ target: this }})); }},
         children,
         childSvg
       }};
     }}
 
     const elements = {{
-      'sdf-data': makeEl('sdf-data', {json.dumps(sdf_match.group(1))}),
-      'dashboard-data': makeEl('dashboard-data', {json.dumps(json_match.group(1))}),
+      'sdf-data': makeEl('sdf-data', {{ textContent: {json.dumps(sdf_match.group(1))} }}),
+      'dashboard-data': makeEl('dashboard-data', {{ textContent: {json.dumps(json_match.group(1))} }}),
+      'themeSelector': makeEl('themeSelector'),
+      'themeBtnLight': makeEl('themeBtnLight', {{ classes: ['theme-selector-btn'], attrs: {{ 'data-theme': 'light' }} }}),
+      'themeBtnDark': makeEl('themeBtnDark', {{ classes: ['theme-selector-btn'], attrs: {{ 'data-theme': 'dark' }} }}),
+      'themeBtnSystem': makeEl('themeBtnSystem', {{ classes: ['theme-selector-btn'], attrs: {{ 'data-theme': 'system' }} }}),
       'mol-3d-viewer': makeEl('mol-3d-viewer'),
       'physics-viewport': makeEl('physics-viewport'),
       'physics-tooltip': makeEl('physics-tooltip'),
       'physics-toggle-btn': makeEl('physics-toggle-btn'),
       'spin-toggle-btn': makeEl('spin-toggle-btn'),
-      'style-btn-stick': makeEl('style-btn-stick'),
-      'style-btn-ballstick': makeEl('style-btn-ballstick'),
-      'style-btn-sphere': makeEl('style-btn-sphere'),
-      'style-btn-surface': makeEl('style-btn-surface'),
+      'style-btn-stick': makeEl('style-btn-stick', {{ attrs: {{ 'data-style-btn': 'stick' }} }}),
+      'style-btn-ballstick': makeEl('style-btn-ballstick', {{ attrs: {{ 'data-style-btn': 'ballstick' }} }}),
+      'style-btn-sphere': makeEl('style-btn-sphere', {{ attrs: {{ 'data-style-btn': 'sphere' }} }}),
+      'style-btn-surface': makeEl('style-btn-surface', {{ attrs: {{ 'data-style-btn': 'surface' }} }}),
       'toggle-fg-btn': makeEl('toggle-fg-btn'),
       'chem-svg-container': makeEl('chem-svg-container'),
       'radar-svg-container': makeEl('radar-svg-container'),
       'hist-svg-container': makeEl('hist-svg-container'),
       'activity-table-search': makeEl('activity-table-search'),
-      'similarity-filter': Object.assign(makeEl('similarity-filter'), {{ value: '70' }}),
-      'mwt-filter': Object.assign(makeEl('mwt-filter'), {{ value: '800' }}),
+      'similarity-filter': makeEl('similarity-filter', {{ value: '70' }}),
+      'mwt-filter': makeEl('mwt-filter', {{ value: '800' }}),
       'similarity-filter-val': makeEl('similarity-filter-val'),
       'mwt-filter-val': makeEl('mwt-filter-val'),
       'visible-analog-count': makeEl('visible-analog-count')
     }};
-    elements['style-btn-stick'].setAttribute('data-style-btn', 'stick');
-    elements['style-btn-ballstick'].setAttribute('data-style-btn', 'ballstick');
-    elements['style-btn-sphere'].setAttribute('data-style-btn', 'sphere');
-    elements['style-btn-surface'].setAttribute('data-style-btn', 'surface');
 
-    const styleBtnList = [
-      elements['style-btn-stick'],
-      elements['style-btn-ballstick'],
-      elements['style-btn-sphere'],
-      elements['style-btn-surface']
-    ];
+    const allElements = Object.values(elements);
+    const mqlListeners = [];
+    const darkMql = {{
+      matches: false,
+      addEventListener(ev, fn) {{ if (ev === 'change') mqlListeners.push(fn); }},
+      fireChange(isDark) {{
+        this.matches = isDark;
+        mqlListeners.forEach(fn => fn({{ matches: isDark }}));
+      }}
+    }};
 
     global.window = {{
       // Simulate sandboxed iframe where localStorage throws SecurityError
       get localStorage() {{
         throw new Error('SecurityError: Storage is disabled inside sandboxed iframe');
       }},
-      matchMedia: () => ({{ matches: false }}),
+      matchMedia: () => darkMql,
       addEventListener() {{}},
       requestAnimationFrame: () => 1,
       cancelAnimationFrame() {{}}
@@ -433,20 +460,65 @@ class TestVisualizations(unittest.TestCase):
       getElementById(id) {{ return elements[id] || null; }},
       createElementNS(ns, tag) {{ return makeEl(tag); }},
       createElement(tag) {{ return makeEl(tag); }},
-      querySelectorAll(sel) {{ return sel === '[data-style-btn]' ? styleBtnList : []; }},
+      querySelectorAll(sel) {{
+        const attrMatch = sel.match(/^\\[([a-z0-9_-]+)\\]$/i);
+        if (attrMatch) return allElements.filter(el => el.hasAttribute(attrMatch[1]));
+        const clsMatch = sel.match(/\\.([a-z0-9_-]+)$/i);
+        if (clsMatch) return allElements.filter(el => el.classList.contains(clsMatch[1]));
+        return [];
+      }},
       addEventListener() {{}}
     }};
 
+    {init_js}
     {js_code}
 
-    // Verify 1: Theme toggle works even when localStorage throws
-    assert.strictEqual(document.documentElement.classList.contains('dark'), false);
-    toggleTheme();
-    assert.strictEqual(document.documentElement.classList.contains('dark'), true);
-    assert.strictEqual(document.documentElement.getAttribute('data-theme'), 'dark');
-    toggleTheme();
-    assert.strictEqual(document.documentElement.classList.contains('dark'), false);
-    assert.strictEqual(document.documentElement.getAttribute('data-theme'), 'light');
+    function assertThemeState(expectedMode, expectedEffective) {{
+      const expectDark = expectedEffective === 'dark';
+      assert.strictEqual(document.documentElement.getAttribute('data-theme-mode'), expectedMode);
+      assert.strictEqual(document.documentElement.getAttribute('data-theme'), expectedEffective);
+      assert.strictEqual(document.documentElement.classList.contains('dark'), expectDark);
+      assert.strictEqual(document.body.classList.contains('dark'), expectDark);
+      for (const [id, mode] of [['themeBtnLight', 'light'], ['themeBtnDark', 'dark'], ['themeBtnSystem', 'system']]) {{
+        const isActive = mode === expectedMode;
+        assert.strictEqual(elements[id].getAttribute('aria-pressed'), isActive ? 'true' : 'false');
+        assert.strictEqual(elements[id].classList.contains('active'), isActive);
+      }}
+    }}
+
+    function assertActiveStyleBtn(activeStyle) {{
+      for (const style of ['stick', 'ballstick', 'sphere', 'surface']) {{
+        const btn = elements['style-btn-' + style];
+        const isActive = style === activeStyle;
+        assert.strictEqual(btn.classList.contains('active'), isActive);
+        assert.strictEqual(btn.getAttribute('aria-pressed'), isActive ? 'true' : 'false');
+      }}
+    }}
+
+    // Verify 1: 3-way Light / Dark / System selector works even when localStorage throws
+    assertThemeState('system', 'light');
+
+    // Live system color-scheme change updates effective theme in 'system' mode
+    darkMql.fireChange(true);
+    assertThemeState('system', 'dark');
+    darkMql.fireChange(false);
+    assertThemeState('system', 'light');
+
+    // Explicit Dark button click pins dark theme and ignores OS changes
+    elements['themeBtnDark'].click();
+    assertThemeState('dark', 'dark');
+    darkMql.fireChange(false);
+    assertThemeState('dark', 'dark');
+
+    // Explicit Light button click pins light theme and ignores OS changes
+    elements['themeBtnLight'].click();
+    assertThemeState('light', 'light');
+    darkMql.fireChange(true);
+    assertThemeState('light', 'light');
+
+    // Clicking System button resumes following live OS preference (currently dark)
+    elements['themeBtnSystem'].click();
+    assertThemeState('system', 'dark');
 
     // Verify 2: 3D Conformer ('Structural Data Diagram') rendered 21 atoms and bonds
     const svg3d = elements['mol-3d-viewer'].firstChild;
@@ -457,10 +529,7 @@ class TestVisualizations(unittest.TestCase):
     assert.strictEqual(circleCount3D, 21, 'Aspirin 3D conformer must render 21 atoms');
 
     // Verify initial active style button is 'ballstick' only
-    assert.strictEqual(elements['style-btn-ballstick'].classList.contains('active'), true);
-    assert.strictEqual(elements['style-btn-stick'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-sphere'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-surface'].classList.contains('active'), false);
+    assertActiveStyleBtn('ballstick');
 
     // Test 3D Zoom In, Zoom Out, Reset View, Style switches + Button Highlighting, and Spin
     zoom3D(1.25);
@@ -470,25 +539,16 @@ class TestVisualizations(unittest.TestCase):
 
     setViewerStyle('stick');
     assert.strictEqual(elements['mol-3d-viewer'].getAttribute('data-style'), 'stick');
-    assert.strictEqual(elements['style-btn-stick'].classList.contains('active'), true);
-    assert.strictEqual(elements['style-btn-ballstick'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-sphere'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-surface'].classList.contains('active'), false);
+    assertActiveStyleBtn('stick');
 
     setViewerStyle('surface');
     assert.strictEqual(elements['mol-3d-viewer'].getAttribute('data-style'), 'surface');
     assert(svg3d.innerHTML.includes('fill-opacity="0.16"'), 'Surface style must render VDW surface');
-    assert.strictEqual(elements['style-btn-surface'].classList.contains('active'), true);
-    assert.strictEqual(elements['style-btn-stick'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-ballstick'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-sphere'].classList.contains('active'), false);
+    assertActiveStyleBtn('surface');
 
     setViewerStyle('sphere');
     assert.strictEqual(elements['mol-3d-viewer'].getAttribute('data-style'), 'sphere');
-    assert.strictEqual(elements['style-btn-sphere'].classList.contains('active'), true);
-    assert.strictEqual(elements['style-btn-surface'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-ballstick'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-stick'].classList.contains('active'), false);
+    assertActiveStyleBtn('sphere');
 
     toggleSpin3D();
     assert.strictEqual(elements['spin-toggle-btn'].textContent, 'Pause Spin');
@@ -496,10 +556,7 @@ class TestVisualizations(unittest.TestCase):
     assert.strictEqual(elements['mol-3d-viewer'].getAttribute('data-zoom'), '1');
     assert.strictEqual(elements['mol-3d-viewer'].getAttribute('data-style'), 'ballstick');
     assert.strictEqual(elements['spin-toggle-btn'].textContent, 'Auto-Spin');
-    assert.strictEqual(elements['style-btn-ballstick'].classList.contains('active'), true);
-    assert.strictEqual(elements['style-btn-stick'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-sphere'].classList.contains('active'), false);
-    assert.strictEqual(elements['style-btn-surface'].classList.contains('active'), false);
+    assertActiveStyleBtn('ballstick');
 
     // Verify 3: Interactive Relationship Node Map rendered all nodes & edges
     const netHtml = elements['physics-viewport'].innerHTML;
@@ -583,20 +640,51 @@ class TestVisualizations(unittest.TestCase):
     }}
 
     clearInterval(spinTimer3D);
+
+    // Verify 6: localStorage persistence when storage is writable
+    const memStore = new Map();
+    Object.defineProperty(global.window, 'localStorage', {{
+      configurable: true,
+      value: {{
+        getItem: k => (memStore.has(k) ? memStore.get(k) : null),
+        setItem: (k, v) => memStore.set(k, String(v))
+      }}
+    }});
+    elements['themeBtnDark'].click();
+    assert.strictEqual(memStore.get('chembl-theme'), 'dark');
+    elements['themeBtnLight'].click();
+    assert.strictEqual(memStore.get('chembl-theme'), 'light');
+    elements['themeBtnSystem'].click();
+    assert.strictEqual(memStore.get('chembl-theme'), 'system');
+
     console.log('ALL_RUNTIME_ASSERTIONS_PASSED');
     """
 
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as hf:
-      hf.write(harness_js)
-      harness_path = hf.name
+    with tempfile.TemporaryDirectory() as tmpdir:
+      # 1. Verify JS syntax via `node --check` on every executable <script> block
+      for idx, script_body in enumerate(scripts):
+        js_file = os.path.join(tmpdir, f"script_{idx}.js")
+        with open(js_file, "w", encoding="utf-8") as tf:
+          tf.write(script_body)
+        check_res = subprocess.run(["node", "--check", js_file], capture_output=True, text=True, check=False)
+        self.assertEqual(check_res.returncode, 0, f"JS syntax error in script #{idx}: {check_res.stderr}")
 
-    try:
+      # 2. Execute JS inside the simulated sandboxed DOM
+      harness_path = os.path.join(tmpdir, "harness.js")
+      with open(harness_path, "w", encoding="utf-8") as hf:
+        hf.write(harness_js)
       run_res = subprocess.run(["node", harness_path], capture_output=True, text=True, check=False)
       self.assertEqual(run_res.returncode, 0, f"Runtime verification failed:\nSTDOUT: {run_res.stdout}\nSTDERR: {run_res.stderr}")
       self.assertIn("ALL_RUNTIME_ASSERTIONS_PASSED", run_res.stdout)
-    finally:
-      if os.path.exists(harness_path):
-        os.remove(harness_path)
+
+  def test_committed_dashboards_have_icon_only_theme_selector(self):
+    """Verify all committed dashboard HTML files ship the icon-only 3-way theme selector."""
+    for rel_path in ("dashboard.html", os.path.join("output", "aspirin", "dashboard.html")):
+      full_path = os.path.join(PROJECT_ROOT, rel_path)
+      with self.subTest(path=rel_path):
+        with open(full_path, "r", encoding="utf-8") as f:
+          content = f.read()
+        self._assert_icon_only_theme_selector(content, label=rel_path)
 
 
 if __name__ == "__main__":

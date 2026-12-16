@@ -22,12 +22,18 @@ real-time client-side filtering sliders.
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import html
 import math
 from typing import Any, Literal
 
 from _common import (
+    COLOR_AMBER,
+    COLOR_EMERALD,
+    COLOR_INDIGO,
+    COLOR_TEAL,
     configure_stdio,
+    format_phase_label,
     load_json_object_cli,
     non_empty_str,
     safe_float,
@@ -35,30 +41,132 @@ from _common import (
     write_text_file,
 )
 
-_COLOR_EMERALD = "#059669"
-_COLOR_TEAL = "#0D9488"
-_COLOR_AMBER = "#D97706"
 _HEATMAP_RGB = {
     "teal": "13, 148, 136",
     "indigo": "79, 70, 229",
 }
 
 
+@dataclass(frozen=True)
+class _AnalogView:
+  esc_cid: str
+  esc_name: str
+  smiles: str
+  esc_smiles: str
+  esc_inchi: str
+  esc_phase: str
+  sim: float
+  sim_pct: str
+  mwt: float
+  alogp: float
+  psa: float
+  hbd: int
+  hba: int
+  bar_color: str
+
+
 def _clamp01(val: float) -> float:
   return max(0.0, min(1.0, val))
 
 
-def _heatmap_style(norm_val: float, palette: Literal["teal", "indigo"] = "teal") -> str:
-  """Compute high-contrast gradient cell background and text color.
+def _similarity_tier_color(sim: float) -> str:
+  """Map Tanimoto similarity % to tier color (mirrors JS getAnalogStyle in generate_dashboard.py)."""
+  if sim >= 90.0:
+    return COLOR_EMERALD
+  if sim >= 85.0:
+    return COLOR_TEAL
+  return COLOR_AMBER
 
-  Transitions from a soft desaturated tint into saturated Vivid Indigo (#4F46E5)
-  or Vibrant Teal (#0D9488).
-  """
+
+def _heatmap_style(norm_val: float, palette: Literal["teal", "indigo"] = "teal") -> str:
+  """Compute high-contrast gradient cell background and text color."""
   clamped = max(0.05, min(1.0, norm_val))
   alpha = round(0.10 + clamped * 0.78, 2)
   rgb = _HEATMAP_RGB.get(palette, _HEATMAP_RGB["teal"])
   text_col = "#FFFFFF" if alpha >= 0.52 else "var(--text-primary)"
   return f"background-color:rgba({rgb}, {alpha});color:{text_col};"
+
+
+def _extract_analog(mol: dict[str, Any], idx: int) -> _AnalogView:
+  """Parse and HTML-escape fields for a single similarity analog."""
+  cid = str(mol.get("molecule_chembl_id") or f"ANALOG_{idx + 1}")
+  name = str(mol.get("pref_name") or "Unspecified Analog")
+  sim = safe_float(mol.get("similarity"), 0.0)
+  structures = mol.get("molecule_structures") or {}
+  smiles = str(structures.get("canonical_smiles") or "")
+  inchi_key = str(structures.get("standard_inchi_key") or "")
+  props = mol.get("molecule_properties") or {}
+  return _AnalogView(
+      esc_cid=html.escape(cid),
+      esc_name=html.escape(name),
+      smiles=smiles,
+      esc_smiles=html.escape(smiles),
+      esc_inchi=html.escape(inchi_key),
+      esc_phase=html.escape(format_phase_label(mol.get("max_phase"))),
+      sim=sim,
+      sim_pct=f"{sim:.1f}%" if sim > 0 else "N/A",
+      mwt=safe_float(props.get("full_mwt"), 0.0),
+      alogp=safe_float(props.get("alogp"), 0.0),
+      psa=safe_float(props.get("psa"), 0.0),
+      hbd=safe_int(props.get("hbd"), 0),
+      hba=safe_int(props.get("hba"), 0),
+      bar_color=_similarity_tier_color(sim),
+  )
+
+
+def _render_heatmap_row(analog: _AnalogView) -> str:
+  sim_norm = _clamp01((analog.sim - 60.0) / 40.0)
+  mwt_norm = _clamp01(analog.mwt / 500.0)
+  alogp_norm = _clamp01(analog.alogp / 5.0)
+  psa_norm = _clamp01(analog.psa / 140.0)
+  hb_norm = _clamp01((analog.hbd + analog.hba) / 10.0)
+  return f"""<tr class="table-row analog-heatmap-row" data-similarity="{analog.sim:.1f}" data-mwt="{analog.mwt:.1f}">
+          <td class="cell-mono" style="font-weight:600">{analog.esc_cid}</td>
+          <td class="cell-mono">{analog.esc_name}</td>
+          <td class="cell-mono heatmap-cell" style="{_heatmap_style(sim_norm, 'teal')}">{analog.sim:.1f}%</td>
+          <td class="cell-mono heatmap-cell" style="{_heatmap_style(mwt_norm, 'indigo')}">{analog.mwt:.1f}</td>
+          <td class="cell-mono heatmap-cell" style="{_heatmap_style(alogp_norm, 'indigo')}">{analog.alogp:.2f}</td>
+          <td class="cell-mono heatmap-cell" style="{_heatmap_style(psa_norm, 'teal')}">{analog.psa:.1f}</td>
+          <td class="cell-mono heatmap-cell" style="{_heatmap_style(hb_norm, 'indigo')}">{analog.hbd} / {analog.hba}</td>
+        </tr>"""
+
+
+def _render_analog_card(analog: _AnalogView) -> str:
+  return f"""
+        <div class="analog-card" data-similarity="{analog.sim:.1f}" data-mwt="{analog.mwt:.1f}">
+          <div>
+            <div class="analog-id-row">
+              <span class="mono-id">{analog.esc_cid}</span>
+              <span class="mono-match" style="color:{analog.bar_color}">{analog.sim_pct} Match</span>
+            </div>
+            <h4 class="analog-name" title="{analog.esc_name}">{analog.esc_name}</h4>
+            <div class="sim-bar-track">
+              <div class="sim-bar-fill" style="width:{min(100.0, analog.sim):.1f}%;background-color:{analog.bar_color}"></div>
+            </div>
+            <div class="analog-smiles" title="{analog.esc_smiles}">
+              {analog.esc_smiles if analog.smiles else "Structure coordinates unavailable"}
+            </div>
+          </div>
+
+          <div class="analog-metrics-row">
+            <div class="analog-metric-pair">
+              <span class="descriptor-label">MW</span>
+              <span class="mono-val">{analog.mwt:.1f} Da</span>
+            </div>
+            <div class="analog-metric-pair">
+              <span class="descriptor-label">AlogP</span>
+              <span class="mono-val">{analog.alogp:.2f}</span>
+            </div>
+            <div class="analog-metric-pair">
+              <span class="descriptor-label">Stage</span>
+              <span class="mono-val">{analog.esc_phase}</span>
+            </div>
+          </div>
+          <div class="analog-footer-row">
+            <span class="mono-secondary" title="{analog.esc_inchi}">{analog.esc_inchi}</span>
+          </div>
+        </div>
+        """
 
 
 def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
@@ -72,94 +180,10 @@ def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
   for mol in raw_molecules:
     if not isinstance(mol, dict):
       continue
-    idx = len(cards)
-    cid = str(mol.get("molecule_chembl_id") or f"ANALOG_{idx + 1}")
-    name = str(mol.get("pref_name") or "Unspecified Analog")
-    sim = safe_float(mol.get("similarity"), 0.0)
-    sim_pct = f"{sim:.1f}%" if sim > 0 else "N/A"
-
-    structures = mol.get("molecule_structures") or {}
-    smiles = str(structures.get("canonical_smiles") or "")
-    inchi_key = str(structures.get("standard_inchi_key") or "")
-
-    props = mol.get("molecule_properties") or {}
-    mwt = safe_float(props.get("full_mwt"), 0.0)
-    max_observed_mwt = max(max_observed_mwt, mwt)
-    alogp = safe_float(props.get("alogp"), 0.0)
-    psa = safe_float(props.get("psa"), 0.0)
-    hbd = safe_int(props.get("hbd"), 0)
-    hba = safe_int(props.get("hba"), 0)
-    max_phase = mol.get("max_phase")
-    phase_str = f"Phase {max_phase}" if max_phase is not None else "Preclinical"
-
-    if sim >= 90.0:
-      bar_color = _COLOR_EMERALD
-    elif sim >= 85.0:
-      bar_color = _COLOR_TEAL
-    else:
-      bar_color = _COLOR_AMBER
-
-    sim_norm = _clamp01((sim - 60.0) / 40.0)
-    mwt_norm = _clamp01(mwt / 500.0)
-    alogp_norm = _clamp01(alogp / 5.0)
-    psa_norm = _clamp01(psa / 140.0)
-    hb_norm = _clamp01((hbd + hba) / 10.0)
-
-    esc_cid = html.escape(cid)
-    esc_name = html.escape(name)
-    esc_smiles = html.escape(smiles)
-    esc_inchi = html.escape(inchi_key)
-    esc_phase = html.escape(phase_str)
-
-    heatmap_rows.append(
-        f"""<tr class="table-row analog-heatmap-row" data-similarity="{sim:.1f}" data-mwt="{mwt:.1f}">
-          <td class="cell-mono" style="font-weight:600">{esc_cid}</td>
-          <td class="cell-mono">{esc_name}</td>
-          <td class="cell-mono heatmap-cell" style="{_heatmap_style(sim_norm, 'teal')}">{sim:.1f}%</td>
-          <td class="cell-mono heatmap-cell" style="{_heatmap_style(mwt_norm, 'indigo')}">{mwt:.1f}</td>
-          <td class="cell-mono heatmap-cell" style="{_heatmap_style(alogp_norm, 'indigo')}">{alogp:.2f}</td>
-          <td class="cell-mono heatmap-cell" style="{_heatmap_style(psa_norm, 'teal')}">{psa:.1f}</td>
-          <td class="cell-mono heatmap-cell" style="{_heatmap_style(hb_norm, 'indigo')}">{hbd} / {hba}</td>
-        </tr>"""
-    )
-
-    cards.append(
-        f"""
-        <div class="analog-card" data-similarity="{sim:.1f}" data-mwt="{mwt:.1f}">
-          <div class="analog-card-top">
-            <div class="analog-id-row">
-              <span class="mono-id">{esc_cid}</span>
-              <span class="mono-match" style="color:{bar_color}">{sim_pct} Match</span>
-            </div>
-            <h4 class="analog-name" title="{esc_name}">{esc_name}</h4>
-            <div class="sim-bar-track">
-              <div class="sim-bar-fill" style="width:{min(100.0, sim):.1f}%;background-color:{bar_color}"></div>
-            </div>
-            <div class="analog-smiles" title="{esc_smiles}">
-              {esc_smiles if smiles else "Structure coordinates unavailable"}
-            </div>
-          </div>
-
-          <div class="analog-metrics-row">
-            <div class="analog-metric-pair">
-              <span class="descriptor-label">MW</span>
-              <span class="mono-val">{mwt:.1f} Da</span>
-            </div>
-            <div class="analog-metric-pair">
-              <span class="descriptor-label">AlogP</span>
-              <span class="mono-val">{alogp:.2f}</span>
-            </div>
-            <div class="analog-metric-pair">
-              <span class="descriptor-label">Stage</span>
-              <span class="mono-val">{esc_phase}</span>
-            </div>
-          </div>
-          <div class="analog-footer-row">
-            <span class="mono-secondary" title="{esc_inchi}">{esc_inchi}</span>
-          </div>
-        </div>
-        """
-    )
+    analog = _extract_analog(mol, len(cards))
+    max_observed_mwt = max(max_observed_mwt, analog.mwt)
+    heatmap_rows.append(_render_heatmap_row(analog))
+    cards.append(_render_analog_card(analog))
 
   total_count = len(cards)
   cards_html = (
@@ -175,7 +199,7 @@ def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
 
   max_mwt_slider = int(math.ceil(max_observed_mwt / 50.0) * 50)
 
-  gallery_html = f"""
+  return f"""
 <section class="bento-panel" id="similarity-section">
   <div class="bento-header">
     <div class="header-title-group">
@@ -202,8 +226,8 @@ def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
     <div class="subcell-toolbar padded-toolbar">
       <h3 class="cell-title">Normalized Descriptor Heatmap Matrix</h3>
       <div class="viz-legend-inline">
-        <span class="legend-item"><span class="legend-dot" style="background:#0D9488"></span>Similarity / TPSA Density</span>
-        <span class="legend-item"><span class="legend-dot" style="background:#4F46E5"></span>MW / Lipophilicity / H-Bond Scale</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{COLOR_TEAL}"></span>Similarity / TPSA Density</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{COLOR_INDIGO}"></span>MW / Lipophilicity / H-Bond Scale</span>
       </div>
     </div>
     <div class="table-scroll-container">
@@ -232,7 +256,6 @@ def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
   </div>
 </section>
 """
-  return gallery_html
 
 
 def main() -> None:

@@ -19,7 +19,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,6 +27,7 @@ import urllib.error
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
+import _common
 import chembl_api
 
 
@@ -77,7 +77,7 @@ class TestChemblApi(unittest.TestCase):
     # Path traversal and query/fragment characters must be percent-encoded
     url_enc = chembl_api._build_url("molecule", item_id="../../status?x=1#frag")
     self.assertNotIn("/../", url_enc)
-    self.assertIn("%2E%2E" if "%2E" in url_enc else "..%2F..%2Fstatus%3Fx%3D1%23frag", url_enc)
+    self.assertIn("..%2F..%2Fstatus%3Fx%3D1%23frag", url_enc)
 
     # Duplicate filter keys must be preserved
     url2 = chembl_api._build_url(
@@ -191,10 +191,10 @@ class TestChemblApi(unittest.TestCase):
     self.assertEqual(m_open.call_count, 1)
 
   def test_to_relative_path_rejects_sibling_prefix(self):
-    """Verify _to_relative_path does not match sibling directory sharing prefix."""
-    root = os.path.abspath(chembl_api._get_project_root())
+    """Verify to_relative_path does not match sibling directory sharing prefix."""
+    root = os.path.abspath(_common.get_project_root())
     sibling = root + "-other" + os.sep + "out.json"
-    self.assertEqual(chembl_api._to_relative_path(sibling), sibling)
+    self.assertEqual(_common.to_relative_path(sibling), sibling)
 
   def test_mock_search_returns_molecules_list(self):
     """Verify molecule --search --mock returns ChEMBL list shape with molecules key."""
@@ -211,9 +211,8 @@ class TestChemblApi(unittest.TestCase):
 
   def test_mock_status(self):
     """Verify status response in mock mode."""
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-      tmp_path = tf.name
-    try:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp_path = os.path.join(tmpdir, "status.json")
       parser = chembl_api.build_parser()
       args = parser.parse_args(["status", "--output", tmp_path, "--mock"])
       chembl_api.cmd_status(args)
@@ -223,15 +222,11 @@ class TestChemblApi(unittest.TestCase):
       self.assertEqual(res.get("status"), "UP")
       self.assertTrue(res.get("mock"))
       self.assertIn("_license_notice", res)
-    finally:
-      if os.path.exists(tmp_path):
-        os.remove(tmp_path)
 
   def test_mock_molecule(self):
     """Verify mock molecule fetch for CHEMBL25."""
-    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
-      tmp_path = tf.name
-    try:
+    with tempfile.TemporaryDirectory() as tmpdir:
+      tmp_path = os.path.join(tmpdir, "molecule.json")
       parser = chembl_api.build_parser()
       args = parser.parse_args(["molecule", "--id", "CHEMBL25", "--output", tmp_path, "--mock"])
       chembl_api.cmd_generic(args)
@@ -241,9 +236,6 @@ class TestChemblApi(unittest.TestCase):
       self.assertEqual(res.get("molecule_chembl_id"), "CHEMBL25")
       self.assertEqual(res.get("pref_name"), "ASPIRIN")
       self.assertIn("molecule_properties", res)
-    finally:
-      if os.path.exists(tmp_path):
-        os.remove(tmp_path)
 
 
 if __name__ == "__main__":

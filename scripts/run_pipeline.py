@@ -31,15 +31,17 @@ import time
 from typing import Any
 
 from _common import (
+    RateLimiter,
+    build_dashboard_payload,
     configure_stdio,
     get_project_root,
-    has_3d_sdf,
     int_range,
     non_empty_str,
     parse_finite_float,
-    resolve_clinical_data,
     to_relative_path,
     utc_now_iso,
+    write_json_file,
+    write_text_file,
 )
 
 _LICENSE_NOTICE = (
@@ -69,28 +71,23 @@ def get_workspace_root() -> str:
 def verify_license_guard() -> None:
   """Verify workspace license guard file; create with UTC timestamp if missing."""
   ws_root = get_workspace_root()
-  guard_dir = os.path.join(ws_root, ".licenses")
-  guard_file = os.path.join(guard_dir, "chembl_database_visualize_LICENSE.txt")
-  fallback_guard = os.path.join(guard_dir, "chembl_database_LICENSE.txt")
+  guard_file = os.path.join(ws_root, ".licenses", "chembl_database_visualize_LICENSE.txt")
 
-  if os.path.exists(guard_file) or os.path.exists(fallback_guard):
+  if os.path.exists(guard_file):
     return
 
   print("================================================================================")
   print(_LICENSE_NOTICE)
   print("================================================================================")
   try:
-    os.makedirs(guard_dir, exist_ok=True)
-    with open(guard_file, "w", encoding="utf-8") as f:
-      f.write(f"{_LICENSE_NOTICE}\nTimestamp: {utc_now_iso()}\n")
+    write_text_file(guard_file, f"{_LICENSE_NOTICE}\nTimestamp: {utc_now_iso()}\n")
   except OSError as e:
     print(f"Warning: Could not persist license guard at {guard_file}: {e}", file=sys.stderr)
 
 
 def run_cmd(args: list[str]) -> tuple[int, str, str]:
   """Execute a subprocess command with UTF-8 pipes and return (code, stdout, stderr)."""
-  env = dict(os.environ)
-  env["PYTHONUTF8"] = "1"
+  env = {**os.environ, "PYTHONUTF8": "1"}
   proc = subprocess.run(
       args,
       capture_output=True,
@@ -125,11 +122,6 @@ def _read_optional_text(path: str | None) -> str:
     return ""
 
 
-def _write_json_file(path: str, payload: Any) -> None:
-  with open(path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2)
-
-
 def _fail_pipeline(step: str, code: int, stderr: str, stdout: str = "") -> None:
   detail = (stderr or stdout or "unknown error").strip()
   print(f"Error in {step}: {detail}", file=sys.stderr)
@@ -141,18 +133,51 @@ class _RateLimitedApiRunner:
 
   def __init__(self, is_mock: bool, min_interval: float = 0.2) -> None:
     self._is_mock = is_mock
-    self._min_interval = min_interval
-    self._last_call: float | None = None
+    # Late-bind time.sleep so tests patching run_pipeline.time.sleep intercept waits.
+    self._limiter = RateLimiter(min_interval, sleep_fn=lambda s: time.sleep(s))
 
   def run(self, cmd: list[str]) -> tuple[int, str, str]:
     if not self._is_mock:
-      now = time.monotonic()
-      if self._last_call is not None:
-        elapsed = now - self._last_call
-        if elapsed < self._min_interval:
-          time.sleep(self._min_interval - elapsed)
-      self._last_call = time.monotonic()
+      self._limiter.wait()
     return run_cmd(cmd)
+
+
+@dataclass(frozen=True)
+class _PipelineContext:
+  """Immutable configuration shared across a single pipeline invocation."""
+
+  args: argparse.Namespace
+  runner: _RateLimitedApiRunner
+  api_script: str
+  out_dir: str
+  sdf_file: str
+  svg_file: str
+  mock_flag: tuple[str, ...]
+
+  def api_cmd(self, *cmd_args: str) -> list[str]:
+    return [sys.executable, self.api_script, *cmd_args, *self.mock_flag]
+
+  def fetch_required_json(self, cmd: list[str], out_path: str, step: str) -> dict[str, Any]:
+    code, out, err = self.runner.run(cmd)
+    if code != 0:
+      _fail_pipeline(f"fetching {step}", code, err, out)
+    payload = _load_valid_json(out_path)
+    if payload is None:
+      _fail_pipeline(f"parsing {step}", 1, "Invalid or error JSON response")
+    return payload
+
+  def fetch_optional_json(
+      self,
+      cmd: list[str],
+      out_path: str,
+      warn_label: str | None = None,
+  ) -> dict[str, Any] | None:
+    code, _, err = self.runner.run(cmd)
+    if code != 0:
+      if warn_label:
+        print(f"Warning: {warn_label}: {err.strip()}", file=sys.stderr)
+      return None
+    return _load_valid_json(out_path)
 
 
 @dataclass
@@ -175,74 +200,55 @@ class _PipelineArtifacts:
 
 
 def _build_activity_cmd(
-    api_script: str,
+    ctx: _PipelineContext,
     filter_key: str,
     filter_val: str,
-    args: argparse.Namespace,
     out_path: str,
-    mock_flag: list[str],
 ) -> list[str]:
   filters = [f"{filter_key}={filter_val}"]
-  if args.activity_type and args.activity_type.strip():
-    filters.append(f"standard_type={args.activity_type.strip()}")
+  if ctx.args.activity_type and ctx.args.activity_type.strip():
+    filters.append(f"standard_type={ctx.args.activity_type.strip()}")
   cmd = [
-      sys.executable, api_script, "activity",
+      sys.executable, ctx.api_script, "activity",
       "--filter", *filters,
-      "--limit", str(args.limit),
+      "--limit", str(ctx.args.limit),
       "--output", out_path,
   ]
-  if not args.no_normalize:
+  if not ctx.args.no_normalize:
     cmd.append("--normalize")
-  return cmd + mock_flag
+  return cmd + list(ctx.mock_flag)
 
 
 def _fetch_structure_assets(
-    runner: _RateLimitedApiRunner,
-    api_script: str,
+    ctx: _PipelineContext,
     chembl_id: str,
-    svg_file: str,
-    sdf_file: str,
-    mock_flag: list[str],
     *,
     warn: bool = False,
 ) -> tuple[str | None, str | None]:
   """Download best-effort 3D SDF and 2D SVG assets; biologics or non-3D records may 404."""
   produced_sdf: str | None = None
-  code_sdf, _, err_sdf = runner.run([
-      sys.executable, api_script, "molecule",
-      "--id", chembl_id,
-      "--dl_format", "sdf",
-      "--output", sdf_file,
-  ] + mock_flag)
-  if code_sdf == 0 and os.path.isfile(sdf_file):
-    produced_sdf = sdf_file
+  code_sdf, _, err_sdf = ctx.runner.run(
+      ctx.api_cmd("molecule", "--id", chembl_id, "--dl_format", "sdf", "--output", ctx.sdf_file)
+  )
+  if code_sdf == 0 and os.path.isfile(ctx.sdf_file):
+    produced_sdf = ctx.sdf_file
   elif warn and code_sdf != 0:
     print(f"Warning: 3D SDF unavailable for {chembl_id}: {err_sdf.strip()}", file=sys.stderr)
 
   produced_svg: str | None = None
-  code_svg, _, err_svg = runner.run([
-      sys.executable, api_script, "image",
-      "--id", chembl_id,
-      "--output", svg_file,
-  ] + mock_flag)
-  if code_svg == 0 and os.path.isfile(svg_file):
-    produced_svg = svg_file
+  code_svg, _, err_svg = ctx.runner.run(
+      ctx.api_cmd("image", "--id", chembl_id, "--output", ctx.svg_file)
+  )
+  if code_svg == 0 and os.path.isfile(ctx.svg_file):
+    produced_svg = ctx.svg_file
   elif warn and code_svg != 0:
     print(f"Warning: 2D SVG unavailable for {chembl_id}: {err_svg.strip()}", file=sys.stderr)
 
   return produced_sdf, produced_svg
 
 
-def _run_molecule_workflow(
-    args: argparse.Namespace,
-    runner: _RateLimitedApiRunner,
-    api_script: str,
-    out_dir: str,
-    svg_file: str,
-    sdf_file: str,
-    mock_flag: list[str],
-) -> _PipelineArtifacts:
-  chembl_id = args.molecule.strip().upper()
+def _run_molecule_workflow(ctx: _PipelineContext) -> _PipelineArtifacts:
+  chembl_id = ctx.args.molecule.strip().upper()
   artifacts = _PipelineArtifacts(
       query_mode="molecule",
       query_type_label="Compound Lookup",
@@ -250,137 +256,96 @@ def _run_molecule_workflow(
       dashboard_title=f"Compound Analysis: {chembl_id}",
   )
 
-  mol_out = os.path.join(out_dir, "molecule_raw.json")
-  code, out, err = runner.run([
-      sys.executable, api_script, "molecule",
-      "--id", chembl_id,
-      "--output", mol_out,
-  ] + mock_flag)
-  if code != 0:
-    _fail_pipeline(f"fetching molecule {chembl_id}", code, err, out)
-  compound_data = _load_valid_json(mol_out)
-  if not compound_data:
-    _fail_pipeline(f"parsing molecule {chembl_id}", 1, "Invalid or error JSON response")
-
+  mol_out = os.path.join(ctx.out_dir, "molecule_raw.json")
+  compound_data = ctx.fetch_required_json(
+      ctx.api_cmd("molecule", "--id", chembl_id, "--output", mol_out),
+      mol_out,
+      f"molecule {chembl_id}",
+  )
   artifacts.compound_data = compound_data
   artifacts.produced_mol_file = mol_out
   pref_name = compound_data.get("pref_name")
   if pref_name:
     artifacts.dashboard_title = f"{pref_name} ({chembl_id}) - Profile & Analytics"
 
-  artifacts.produced_sdf, artifacts.produced_svg = _fetch_structure_assets(
-      runner, api_script, chembl_id, svg_file, sdf_file, mock_flag, warn=True
+  artifacts.produced_sdf, artifacts.produced_svg = _fetch_structure_assets(ctx, chembl_id, warn=True)
+
+  act_out = os.path.join(ctx.out_dir, "activities_raw.json")
+  activity_data = ctx.fetch_optional_json(
+      _build_activity_cmd(ctx, "molecule_chembl_id", chembl_id, act_out),
+      act_out,
+      warn_label=f"Bioactivity fetch failed for {chembl_id}",
+  )
+  if activity_data is not None:
+    artifacts.activity_data = activity_data
+    artifacts.produced_act_file = act_out
+
+  mech_out = os.path.join(ctx.out_dir, "mechanisms_raw.json")
+  mech_payload = ctx.fetch_optional_json(
+      ctx.api_cmd("mechanism", "--filter", f"molecule_chembl_id={chembl_id}", "--output", mech_out),
+      mech_out,
+  )
+  ind_out = os.path.join(ctx.out_dir, "indications_raw.json")
+  ind_payload = ctx.fetch_optional_json(
+      ctx.api_cmd("drug_indication", "--filter", f"molecule_chembl_id={chembl_id}", "--output", ind_out),
+      ind_out,
   )
 
-  act_out = os.path.join(out_dir, "activities_raw.json")
-  code, _, err = runner.run(
-      _build_activity_cmd(api_script, "molecule_chembl_id", chembl_id, args, act_out, mock_flag)
-  )
-  if code == 0:
-    artifacts.activity_data = _load_valid_json(act_out)
-    if artifacts.activity_data is not None:
-      artifacts.produced_act_file = act_out
-  else:
-    print(f"Warning: Bioactivity fetch failed for {chembl_id}: {err.strip()}", file=sys.stderr)
+  mechanisms = mech_payload["mechanisms"] if (mech_payload and isinstance(mech_payload.get("mechanisms"), list)) else []
+  indications = ind_payload["drug_indications"] if (ind_payload and isinstance(ind_payload.get("drug_indications"), list)) else []
+  if mechanisms or indications:
+    artifacts.drug_data = {"mechanisms": mechanisms, "drug_indications": indications}
 
-  mech_out = os.path.join(out_dir, "mechanisms_raw.json")
-  code_m, _, _ = runner.run([
-      sys.executable, api_script, "mechanism",
-      "--filter", f"molecule_chembl_id={chembl_id}",
-      "--output", mech_out,
-  ] + mock_flag)
-  ind_out = os.path.join(out_dir, "indications_raw.json")
-  code_i, _, _ = runner.run([
-      sys.executable, api_script, "drug_indication",
-      "--filter", f"molecule_chembl_id={chembl_id}",
-      "--output", ind_out,
-  ] + mock_flag)
-
-  mechs: list[Any] = []
-  if code_m == 0:
-    m_obj = _load_valid_json(mech_out)
-    if m_obj and isinstance(m_obj.get("mechanisms"), list):
-      mechs = m_obj["mechanisms"]
-  inds: list[Any] = []
-  if code_i == 0:
-    i_obj = _load_valid_json(ind_out)
-    if i_obj and isinstance(i_obj.get("drug_indications"), list):
-      inds = i_obj["drug_indications"]
-  if mechs or inds:
-    artifacts.drug_data = {"mechanisms": mechs, "drug_indications": inds}
-
-  # Fetch similarity analogs only when canonical SMILES is available.
   smiles = (compound_data.get("molecule_structures") or {}).get("canonical_smiles")
   if smiles:
-    sim_out = os.path.join(out_dir, "similarity_raw.json")
-    code, _, err = runner.run([
-        sys.executable, api_script, "similarity",
-        "--smiles", smiles,
-        "--similarity", str(args.similarity),
-        "--limit", str(args.limit),
-        "--output", sim_out,
-    ] + mock_flag)
-    if code == 0:
-      artifacts.similarity_data = _load_valid_json(sim_out)
-      if artifacts.similarity_data is not None:
-        artifacts.produced_sim_file = sim_out
-    else:
-      print(f"Warning: Similarity search failed for {chembl_id}: {err.strip()}", file=sys.stderr)
+    sim_out = os.path.join(ctx.out_dir, "similarity_raw.json")
+    similarity_data = ctx.fetch_optional_json(
+        ctx.api_cmd(
+            "similarity",
+            "--smiles", smiles,
+            "--similarity", str(ctx.args.similarity),
+            "--limit", str(ctx.args.limit),
+            "--output", sim_out,
+        ),
+        sim_out,
+        warn_label=f"Similarity search failed for {chembl_id}",
+    )
+    if similarity_data is not None:
+      artifacts.similarity_data = similarity_data
+      artifacts.produced_sim_file = sim_out
 
   return artifacts
 
 
-def _run_target_workflow(
-    args: argparse.Namespace,
-    runner: _RateLimitedApiRunner,
-    api_script: str,
-    out_dir: str,
-    mock_flag: list[str],
-) -> _PipelineArtifacts:
-  target_id = args.target.strip().upper()
-  tgt_out = os.path.join(out_dir, "target_raw.json")
-  code, out, err = runner.run([
-      sys.executable, api_script, "target",
-      "--id", target_id,
-      "--output", tgt_out,
-  ] + mock_flag)
-  if code != 0:
-    _fail_pipeline(f"fetching target {target_id}", code, err, out)
-  tgt_data = _load_valid_json(tgt_out)
-  if not tgt_data:
-    _fail_pipeline(f"parsing target {target_id}", 1, "Invalid or error JSON response")
-  tgt_name = tgt_data.get("pref_name") or target_id
-
-  act_out = os.path.join(out_dir, "activities_raw.json")
-  code, out, err = runner.run(
-      _build_activity_cmd(api_script, "target_chembl_id", target_id, args, act_out, mock_flag)
+def _run_target_workflow(ctx: _PipelineContext) -> _PipelineArtifacts:
+  target_id = ctx.args.target.strip().upper()
+  target_out = os.path.join(ctx.out_dir, "target_raw.json")
+  target_data = ctx.fetch_required_json(
+      ctx.api_cmd("target", "--id", target_id, "--output", target_out),
+      target_out,
+      f"target {target_id}",
   )
-  if code != 0:
-    _fail_pipeline(f"fetching activities for target {target_id}", code, err, out)
-  activity_data = _load_valid_json(act_out)
-  if activity_data is None:
-    _fail_pipeline(f"parsing activities for target {target_id}", 1, "Invalid or error JSON response")
+  target_name = target_data.get("pref_name") or target_id
+
+  act_out = os.path.join(ctx.out_dir, "activities_raw.json")
+  activity_data = ctx.fetch_required_json(
+      _build_activity_cmd(ctx, "target_chembl_id", target_id, act_out),
+      act_out,
+      f"activities for target {target_id}",
+  )
 
   return _PipelineArtifacts(
       query_mode="target",
       query_type_label="Target SAR",
       query_value=target_id,
-      dashboard_title=f"{tgt_name} ({target_id}) - Target Bioactivity Profile",
+      dashboard_title=f"{target_name} ({target_id}) - Target Bioactivity Profile",
       activity_data=activity_data,
       produced_act_file=act_out,
   )
 
 
-def _run_smiles_workflow(
-    args: argparse.Namespace,
-    runner: _RateLimitedApiRunner,
-    api_script: str,
-    out_dir: str,
-    svg_file: str,
-    sdf_file: str,
-    mock_flag: list[str],
-) -> _PipelineArtifacts:
-  query_smiles = args.smiles.strip()
+def _run_smiles_workflow(ctx: _PipelineContext) -> _PipelineArtifacts:
+  query_smiles = ctx.args.smiles.strip()
   short_smiles = f"{query_smiles[:30]}..." if len(query_smiles) > 30 else query_smiles
   artifacts = _PipelineArtifacts(
       query_mode="smiles",
@@ -389,19 +354,18 @@ def _run_smiles_workflow(
       dashboard_title=f"Chemical Similarity Search: {short_smiles}",
   )
 
-  sim_out = os.path.join(out_dir, "similarity_raw.json")
-  code, out, err = runner.run([
-      sys.executable, api_script, "similarity",
-      "--smiles", query_smiles,
-      "--similarity", str(args.similarity),
-      "--limit", str(args.limit),
-      "--output", sim_out,
-  ] + mock_flag)
-  if code != 0:
-    _fail_pipeline("running SMILES similarity search", code, err, out)
-  similarity_data = _load_valid_json(sim_out)
-  if similarity_data is None:
-    _fail_pipeline("parsing SMILES similarity response", 1, "Invalid or error JSON response")
+  sim_out = os.path.join(ctx.out_dir, "similarity_raw.json")
+  similarity_data = ctx.fetch_required_json(
+      ctx.api_cmd(
+          "similarity",
+          "--smiles", query_smiles,
+          "--similarity", str(ctx.args.similarity),
+          "--limit", str(ctx.args.limit),
+          "--output", sim_out,
+      ),
+      sim_out,
+      "SMILES similarity search",
+  )
   artifacts.similarity_data = similarity_data
   artifacts.produced_sim_file = sim_out
 
@@ -416,9 +380,7 @@ def _run_smiles_workflow(
         "molecule_structures": top_hit.get("molecule_structures") or {"canonical_smiles": query_smiles},
         "molecule_properties": top_hit.get("molecule_properties") or {},
     }
-    artifacts.produced_sdf, artifacts.produced_svg = _fetch_structure_assets(
-        runner, api_script, ref_id, svg_file, sdf_file, mock_flag
-    )
+    artifacts.produced_sdf, artifacts.produced_svg = _fetch_structure_assets(ctx, ref_id)
   else:
     compound_data = {
         "molecule_chembl_id": "QUERY",
@@ -428,92 +390,67 @@ def _run_smiles_workflow(
         "molecule_properties": {},
     }
 
-  mol_out = os.path.join(out_dir, "molecule_raw.json")
-  _write_json_file(mol_out, compound_data)
+  mol_out = os.path.join(ctx.out_dir, "molecule_raw.json")
+  write_json_file(mol_out, compound_data)
   artifacts.compound_data = compound_data
   artifacts.produced_mol_file = mol_out
   return artifacts
 
 
-def _run_search_workflow(
-    args: argparse.Namespace,
-    runner: _RateLimitedApiRunner,
-    api_script: str,
-    out_dir: str,
-    svg_file: str,
-    sdf_file: str,
-    mock_flag: list[str],
-) -> _PipelineArtifacts:
-  search_q = args.search.strip()
+def _run_search_workflow(ctx: _PipelineContext) -> _PipelineArtifacts:
+  search_query = ctx.args.search.strip()
   artifacts = _PipelineArtifacts(
       query_mode="search",
       query_type_label="Free-Text Search",
-      query_value=search_q,
-      dashboard_title=f"ChEMBL Query: {search_q}",
+      query_value=search_query,
+      dashboard_title=f"ChEMBL Query: {search_query}",
   )
 
-  srch_out = os.path.join(out_dir, "search_raw.json")
-  code, out, err = runner.run([
-      sys.executable, api_script, "molecule",
-      "--search", search_q,
-      "--limit", str(args.limit),
-      "--output", srch_out,
-  ] + mock_flag)
-  if code != 0:
-    _fail_pipeline(f"searching molecules for {search_q!r}", code, err, out)
-  raw_srch = _load_valid_json(srch_out)
-  if raw_srch is None:
-    _fail_pipeline(f"parsing search response for {search_q!r}", 1, "Invalid or error JSON response")
+  search_out = os.path.join(ctx.out_dir, "search_raw.json")
+  raw_search = ctx.fetch_required_json(
+      ctx.api_cmd("molecule", "--search", search_query, "--limit", str(ctx.args.limit), "--output", search_out),
+      search_out,
+      f"molecules for {search_query!r}",
+  )
 
-  mols = raw_srch.get("molecules") or []
-  if not mols or not isinstance(mols[0], dict):
+  molecules = raw_search.get("molecules") or []
+  if not molecules or not isinstance(molecules[0], dict):
     return artifacts
 
-  compound_data = mols[0]
+  compound_data = molecules[0]
   artifacts.compound_data = compound_data
   artifacts.dashboard_title = f"{compound_data.get('pref_name') or 'Compound'} - Search Profile"
-  mol_out = os.path.join(out_dir, "molecule_raw.json")
-  _write_json_file(mol_out, compound_data)
+  mol_out = os.path.join(ctx.out_dir, "molecule_raw.json")
+  write_json_file(mol_out, compound_data)
   artifacts.produced_mol_file = mol_out
 
   hit_id = compound_data.get("molecule_chembl_id")
   if hit_id:
-    artifacts.produced_sdf, artifacts.produced_svg = _fetch_structure_assets(
-        runner, api_script, str(hit_id), svg_file, sdf_file, mock_flag
-    )
+    artifacts.produced_sdf, artifacts.produced_svg = _fetch_structure_assets(ctx, str(hit_id))
   return artifacts
 
 
 def _write_consolidated_data(artifacts: _PipelineArtifacts, data_file: str) -> None:
   sdf_text = _read_optional_text(artifacts.produced_sdf)
   svg_text = _read_optional_text(artifacts.produced_svg)
-  mechanisms, indications = resolve_clinical_data(artifacts.compound_data, artifacts.drug_data)
-
-  consolidated = {
-      "metadata": {
-          "title": artifacts.dashboard_title,
-          "generated_at": utc_now_iso(),
-          "chembl_release": "ChEMBL_34",
-          "skill_version": "2.0.0",
-          "disclaimer": _SCIENTIFIC_DISCLAIMER,
-      },
-      "query_context": {"type": artifacts.query_type_label, "value": artifacts.query_value},
+  consolidated = build_dashboard_payload(
+      title=artifacts.dashboard_title,
+      disclaimer=_SCIENTIFIC_DISCLAIMER,
+      query_context={"type": artifacts.query_type_label, "value": artifacts.query_value},
+      compound_data=artifacts.compound_data,
+      sdf_content=sdf_text,
+      svg_content=svg_text,
+      activity_data=artifacts.activity_data,
+      drug_data=artifacts.drug_data,
+      similarity_data=artifacts.similarity_data,
+  )
+  consolidated.update({
       "query_type": artifacts.query_mode,
       "title": artifacts.dashboard_title,
-      "molecule": artifacts.compound_data,
-      "structures": {
-          "has_3d": has_3d_sdf(sdf_text),
-          "sdf": sdf_text,
-          "svg": svg_text,
-      },
-      "bioactivities": artifacts.activity_data.get("activities", []) if artifacts.activity_data else [],
-      "mechanisms": mechanisms,
-      "indications": indications,
-      "similarities": artifacts.similarity_data.get("molecules", []) if artifacts.similarity_data else [],
       "attribution": _CITATION_SUMMARY,
       "disclaimer": _SCIENTIFIC_DISCLAIMER,
-  }
-  _write_json_file(data_file, consolidated)
+  })
+  write_json_file(data_file, consolidated)
 
 
 def _compile_dashboard(
@@ -538,9 +475,9 @@ def _compile_dashboard(
   if artifacts.produced_act_file:
     dash_cmd.extend(["--activity_json", artifacts.produced_act_file])
   if artifacts.drug_data:
-    drug_f = os.path.join(out_dir, "drug_summary.json")
-    _write_json_file(drug_f, artifacts.drug_data)
-    dash_cmd.extend(["--drug_json", drug_f])
+    drug_summary_path = os.path.join(out_dir, "drug_summary.json")
+    write_json_file(drug_summary_path, artifacts.drug_data)
+    dash_cmd.extend(["--drug_json", drug_summary_path])
   if artifacts.produced_sim_file:
     dash_cmd.extend(["--similarity_json", artifacts.produced_sim_file])
 
@@ -631,9 +568,8 @@ def main() -> None:
 
   args = parser.parse_args()
 
-  if args.artifact_dir is not None:
-    if not args.artifact_dir.strip() or not os.path.isdir(args.artifact_dir):
-      parser.error(f"--artifact_dir directory not found: {args.artifact_dir!r}")
+  if args.artifact_dir is not None and (not args.artifact_dir.strip() or not os.path.isdir(args.artifact_dir)):
+    parser.error(f"--artifact_dir directory not found: {args.artifact_dir!r}")
 
   verify_license_guard()
 
@@ -641,36 +577,39 @@ def main() -> None:
   os.makedirs(out_dir, exist_ok=True)
 
   ws_root = os.path.abspath(get_workspace_root())
-  api_script = os.path.join(ws_root, "scripts", "chembl_api.py")
   gen_script = os.path.join(ws_root, "scripts", "generate_dashboard.py")
-  mock_flag = ["--mock"] if args.mock else []
-  runner = _RateLimitedApiRunner(is_mock=args.mock)
-
-  sdf_file = os.path.join(out_dir, "structure.sdf")
-  svg_file = os.path.join(out_dir, "structure.svg")
+  ctx = _PipelineContext(
+      args=args,
+      runner=_RateLimitedApiRunner(is_mock=args.mock),
+      api_script=os.path.join(ws_root, "scripts", "chembl_api.py"),
+      out_dir=out_dir,
+      sdf_file=os.path.join(out_dir, "structure.sdf"),
+      svg_file=os.path.join(out_dir, "structure.svg"),
+      mock_flag=("--mock",) if args.mock else (),
+  )
   data_file = os.path.join(out_dir, "data.json")
   dashboard_file = os.path.join(out_dir, "dashboard.html")
 
   if args.molecule:
-    artifacts = _run_molecule_workflow(args, runner, api_script, out_dir, svg_file, sdf_file, mock_flag)
+    artifacts = _run_molecule_workflow(ctx)
   elif args.target:
-    artifacts = _run_target_workflow(args, runner, api_script, out_dir, mock_flag)
+    artifacts = _run_target_workflow(ctx)
   elif args.smiles:
-    artifacts = _run_smiles_workflow(args, runner, api_script, out_dir, svg_file, sdf_file, mock_flag)
+    artifacts = _run_smiles_workflow(ctx)
   else:
-    artifacts = _run_search_workflow(args, runner, api_script, out_dir, svg_file, sdf_file, mock_flag)
+    artifacts = _run_search_workflow(ctx)
 
   _write_consolidated_data(artifacts, data_file)
   _compile_dashboard(artifacts, gen_script, out_dir, dashboard_file)
 
-  # If artifact_dir is specified, copy dashboard.html there (fail closed on copy error).
-  art_dash: str | None = None
+  # Fail closed on artifact copy error.
+  artifact_dashboard: str | None = None
   if args.artifact_dir:
-    art_dash = os.path.join(os.path.abspath(args.artifact_dir), "dashboard.html")
-    if os.path.abspath(dashboard_file) != os.path.abspath(art_dash):
-      shutil.copyfile(dashboard_file, art_dash)
+    artifact_dashboard = os.path.join(os.path.abspath(args.artifact_dir), "dashboard.html")
+    if os.path.abspath(dashboard_file) != os.path.abspath(artifact_dashboard):
+      shutil.copyfile(dashboard_file, artifact_dashboard)
 
-  _print_summary(artifacts, args, ws_root, dashboard_file, art_dash, data_file)
+  _print_summary(artifacts, args, ws_root, dashboard_file, artifact_dashboard, data_file)
 
 
 if __name__ == "__main__":

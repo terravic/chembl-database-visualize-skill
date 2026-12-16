@@ -1,18 +1,34 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <meta name="description" content="Interactive ChEMBL molecular structure, bioactivity potency, and chemical similarity analytics dashboard for ASPIRIN (CHEMBL25) - Profile &amp; Analytics."/>
   <title>ASPIRIN (CHEMBL25) - Profile &amp; Analytics - ChEMBL Analytics</title>
 
+  <script>
+    (function () {
+      let mode = 'system';
+      try {
+        const saved = window.localStorage ? window.localStorage.getItem('chembl-theme') : null;
+        if (saved === 'light' || saved === 'dark' || saved === 'system') {
+          mode = saved;
+        }
+      } catch (e) {
+        // Sandboxed iframes may throw SecurityError when accessing localStorage.
+      }
+      const prefersDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      const isDark = mode === 'dark' || (mode === 'system' && prefersDark);
+      const htmlEl = document.documentElement;
+      htmlEl.classList.toggle('dark', isDark);
+      htmlEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
+      htmlEl.setAttribute('data-theme-mode', mode);
+    })();
+  </script>
+
   <!-- Typography Pairing: DM Sans & IBM Plex Mono -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.0.0/index.min.css"/>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/ibm-plex-mono@5.0.0/index.min.css"/>
-
-  <!-- tailwindcss compatibility hook for integration suites -->
-  <!-- 3Dmol.js WebGL Molecular Viewer -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js" async></script>
 
   <style>
     /* =========================================================================
@@ -48,7 +64,6 @@
     }
 
     html.dark,
-    :root.dark,
     body.dark,
     html[data-theme="dark"] {
       --bg-page: #0D0E11;
@@ -57,6 +72,18 @@
       --text-primary: #ECE8E2;
       --text-secondary: #9A9895;
       --chart-grid: #292A30;
+    }
+
+    /* No-JS / pre-hydration fallback for OS dark preference when light is not explicitly set. */
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+      --bg-page: #0D0E11;
+      --bg-surface: #16171D;
+      --border: #292A30;
+      --text-primary: #ECE8E2;
+      --text-secondary: #9A9895;
+      --chart-grid: #292A30;
+      }
     }
 
     *, *::before, *::after {
@@ -124,39 +151,51 @@
       gap: 10px;
     }
 
-    /* Theme Toggle Button */
-    .theme-switch-btn {
-      width: 34px;
-      height: 34px;
-      border-radius: 6px;
+    /* Segmented 3-Way Icon-Only Theme Selector */
+    .theme-selector {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 7px;
       border: 1px solid var(--border);
-      background-color: var(--bg-surface);
-      color: var(--text-primary);
+      background-color: var(--bg-page);
+    }
+
+    .theme-selector-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 5px;
+      background-color: transparent;
+      color: var(--text-secondary);
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      transition: border-color 0.15s ease, color 0.15s ease;
+      padding: 0;
+      transition: background-color 0.15s ease, color 0.15s ease;
     }
 
-    .theme-switch-btn:hover {
-      border-color: var(--viz-teal);
-      color: var(--viz-teal);
+    .theme-selector-btn:hover {
+      background-color: var(--bg-surface);
+      color: var(--text-primary);
     }
 
-    html.dark #theme-light-label,
-    html[data-theme="dark"] #theme-light-label {
+    .theme-selector-btn:focus-visible {
+      outline: 2px solid var(--viz-teal);
+      outline-offset: 1px;
+    }
+
+    .theme-selector-btn.active,
+    .theme-selector-btn[aria-pressed="true"] {
+      background-color: var(--viz-teal);
+      color: #FFFFFF;
+    }
+
+    .theme-selector-btn svg {
       display: block;
-    }
-    html.dark #theme-dark-label,
-    html[data-theme="dark"] #theme-dark-label {
-      display: none;
-    }
-    html:not(.dark) #theme-light-label {
-      display: none;
-    }
-    html:not(.dark) #theme-dark-label {
-      display: block;
+      pointer-events: none;
     }
 
     /* Action & Control Buttons */
@@ -311,8 +350,10 @@
     }
 
     /* Visualization Viewports */
-    .viz-viewport-2d {
-      height: 240px;
+    .viz-viewport-2d,
+    .viz-viewport-3d,
+    .viz-viewport-radar,
+    .viz-viewport-hist {
       display: flex;
       align-items: center;
       justify-content: center;
@@ -321,54 +362,31 @@
       cursor: grab;
     }
 
-    .viz-viewport-2d:active {
+    .viz-viewport-2d:active,
+    .viz-viewport-3d:active,
+    .viz-viewport-radar:active,
+    .viz-viewport-hist:active {
       cursor: grabbing;
+    }
+
+    .viz-viewport-2d {
+      height: 240px;
     }
 
     .viz-viewport-3d {
       height: 256px;
       min-height: 256px;
       width: 100%;
-      position: relative;
       background-color: var(--bg-surface);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      cursor: grab;
-    }
-
-    .viz-viewport-3d:active {
-      cursor: grabbing;
     }
 
     .viz-viewport-radar {
       height: 260px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      position: relative;
-      cursor: grab;
-    }
-
-    .viz-viewport-radar:active {
-      cursor: grabbing;
     }
 
     .viz-viewport-hist {
       height: 240px;
       padding: 12px 16px 16px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      position: relative;
-      cursor: grab;
-    }
-
-    .viz-viewport-hist:active {
-      cursor: grabbing;
     }
 
     .viz-viewport-network {
@@ -886,23 +904,18 @@
       </div>
       <div class="header-controls">
         <button type="button" id="export-json-btn" onclick="exportDataJSON()" class="btn-control">Export JSON</button>
-        <!-- Theme Switcher Button -->
-        <button id="theme-toggle-btn" type="button" onclick="toggleTheme()" aria-label="Toggle theme" class="theme-switch-btn">
-          <svg id="theme-light-label" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2"></path>
-            <path d="M12 20v2"></path>
-            <path d="m4.93 4.93 1.41 1.41"></path>
-            <path d="m17.66 17.66 1.41 1.41"></path>
-            <path d="M2 12h2"></path>
-            <path d="M20 12h2"></path>
-            <path d="m6.34 17.66-1.41 1.41"></path>
-            <path d="m19.07 4.93-1.41 1.41"></path>
-          </svg>
-          <svg id="theme-dark-label" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
-          </svg>
-        </button>
+        <!-- 3-Way Icon-Only Theme Selector (Light / Dark / System) -->
+        <div id="themeSelector" class="theme-selector" role="group" aria-label="Color theme">
+          <button type="button" id="themeBtnLight" class="theme-selector-btn" data-theme="light" title="Light theme" aria-label="Light theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg>
+          </button>
+          <button type="button" id="themeBtnDark" class="theme-selector-btn" data-theme="dark" title="Dark theme" aria-label="Dark theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+          </button>
+          <button type="button" id="themeBtnSystem" class="theme-selector-btn" data-theme="system" title="System theme" aria-label="System theme" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"></rect><path d="M8 21h8M12 17v4"></path></svg>
+          </button>
+        </div>
       </div>
     </div>
   </header>
@@ -916,7 +929,7 @@
       <h2 class="panel-title">ASPIRIN</h2>
       <span class="mono-meta">CHEMBL25 &middot; C9H8O4 &middot; Phase 4</span>
     </div>
-    <div class="header-actions">
+    <div>
       
     </div>
   </div>
@@ -934,8 +947,8 @@
             <button type="button" id="toggle-fg-btn" onclick="toggleFunctionalGroupHighlights()" class="btn-control">Toggle Highlights</button>
           </div>
         </div>
-        <div id="chem-svg-container" class="viz-viewport-2d interactive-viewport" data-zoom-target="chem2d">
-          <div id="chem2d-stage" class="zoom-stage">
+        <div id="chem-svg-container" class="viz-viewport-2d">
+          <div id="chem2d-stage">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 320" width="100%" height="100%" shape-rendering="geometricPrecision">
   <defs>
     <style>
@@ -1047,8 +1060,8 @@
             <button type="button" id="radar-reset" onclick="resetView('radar')" class="btn-control" title="Reset View">Reset View</button>
           </div>
         </div>
-        <div id="radar-svg-container" class="viz-viewport-radar interactive-viewport" data-zoom-target="radar">
-          <div id="radar-stage" class="zoom-stage">
+        <div id="radar-svg-container" class="viz-viewport-radar">
+          <div id="radar-stage">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 300" width="100%" height="100%">
   <rect width="360" height="300" fill="transparent"/>
   <polygon points="180.0,118.2 200.6,130.1 200.6,153.9 180.0,165.8 159.4,153.9 159.4,130.1 180.0,118.2" fill="none" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/><polygon points="180.0,94.5 221.1,118.2 221.1,165.8 180.0,189.5 138.9,165.8 138.9,118.3 180.0,94.5" fill="none" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/><polygon points="180.0,70.8 241.7,106.4 241.7,177.6 180.0,213.2 118.3,177.6 118.3,106.4 180.0,70.8" fill="none" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/><polygon points="180.0,47.0 262.3,94.5 262.3,189.5 180.0,237.0 97.7,189.5 97.7,94.5 180.0,47.0" fill="none" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/>
@@ -1298,12 +1311,12 @@
         <h3 class="cell-title">Potency Spread (pIC50)</h3>
         <div class="control-group">
           <button type="button" id="hist-zoom-in" onclick="zoomView('hist', 1.25)" class="btn-control" title="Zoom In">Zoom In</button>
-          <button type="button" id="hist-zoom-out" onclick="zoomView('hist', 0.8)" class="btn-control" title="Zoom Out">Zoom Out</button>
-          <button type="button" id="hist-reset" onclick="resetView('hist')" class="btn-control" title="Reset View">Reset View</button>
+            <button type="button" id="hist-zoom-out" onclick="zoomView('hist', 0.8)" class="btn-control" title="Zoom Out">Zoom Out</button>
+            <button type="button" id="hist-reset" onclick="resetView('hist')" class="btn-control" title="Reset View">Reset View</button>
         </div>
       </div>
-      <div id="hist-svg-container" class="viz-viewport-hist interactive-viewport" data-zoom-target="hist">
-        <div id="hist-stage" class="zoom-stage">
+      <div id="hist-svg-container" class="viz-viewport-hist">
+        <div id="hist-stage">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 230" width="100%" height="100%">
   <rect width="420" height="230" fill="transparent"/>
   <line x1="36" y1="152.5" x2="404" y2="152.5" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/><line x1="36" y1="109.0" x2="404" y2="109.0" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/><line x1="36" y1="65.5" x2="404" y2="65.5" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/><line x1="36" y1="22.0" x2="404" y2="22.0" stroke="var(--chart-grid, #E7E5E4)" stroke-width="1" stroke-dasharray="2,2"/>
@@ -1415,8 +1428,8 @@
     <div class="filter-controls-bar">
       <div class="slider-group">
         <label for="similarity-filter" class="slider-label">Min Similarity</label>
-        <input type="range" id="similarity-filter" min="50" max="100" value="70" step="1" oninput="updateAnalogFilters()" class="range-slider"/>
-        <span id="similarity-filter-val" class="mono-slider-val">70%</span>
+        <input type="range" id="similarity-filter" min="0" max="100" value="0" step="1" oninput="updateAnalogFilters()" class="range-slider"/>
+        <span id="similarity-filter-val" class="mono-slider-val">0%</span>
       </div>
       <div class="slider-group">
         <label for="mwt-filter" class="slider-label">Max MW</label>
@@ -1500,7 +1513,7 @@
   <div id="analog-grid" class="analog-bento-grid">
     
         <div class="analog-card" data-similarity="100.0" data-mwt="180.2">
-          <div class="analog-card-top">
+          <div>
             <div class="analog-id-row">
               <span class="mono-id">CHEMBL25</span>
               <span class="mono-match" style="color:#059669">100.0% Match</span>
@@ -1534,7 +1547,7 @@
         </div>
         
         <div class="analog-card" data-similarity="91.2" data-mwt="138.1">
-          <div class="analog-card-top">
+          <div>
             <div class="analog-id-row">
               <span class="mono-id">CHEMBL26</span>
               <span class="mono-match" style="color:#059669">91.2% Match</span>
@@ -1568,7 +1581,7 @@
         </div>
         
         <div class="analog-card" data-similarity="86.4" data-mwt="250.2">
-          <div class="analog-card-top">
+          <div>
             <div class="analog-id-row">
               <span class="mono-id">CHEMBL112</span>
               <span class="mono-match" style="color:#0D9488">86.4% Match</span>
@@ -1602,14 +1615,14 @@
         </div>
         
         <div class="analog-card" data-similarity="84.7" data-mwt="258.2">
-          <div class="analog-card-top">
+          <div>
             <div class="analog-id-row">
               <span class="mono-id">CHEMBL1235</span>
-              <span class="mono-match" style="color:#0D9488">84.7% Match</span>
+              <span class="mono-match" style="color:#D97706">84.7% Match</span>
             </div>
             <h4 class="analog-name" title="SALSALATE">SALSALATE</h4>
             <div class="sim-bar-track">
-              <div class="sim-bar-fill" style="width:84.7%;background-color:#0D9488"></div>
+              <div class="sim-bar-fill" style="width:84.7%;background-color:#D97706"></div>
             </div>
             <div class="analog-smiles" title="O=C(Oc1ccccc1C(=O)O)c1ccccc1O">
               O=C(Oc1ccccc1C(=O)O)c1ccccc1O
@@ -1636,7 +1649,7 @@
         </div>
         
         <div class="analog-card" data-similarity="81.3" data-mwt="313.3">
-          <div class="analog-card-top">
+          <div>
             <div class="analog-id-row">
               <span class="mono-id">CHEMBL501</span>
               <span class="mono-match" style="color:#D97706">81.3% Match</span>
@@ -1750,17 +1763,37 @@ $$$$
 
   <!-- Embedded Dashboard Raw Payload -->
   <script id="dashboard-data" type="application/json">
-{"metadata": {"title": "ASPIRIN (CHEMBL25) - Profile & Analytics", "generated_at": "2026-10-22T16:06:00Z", "chembl_release": "ChEMBL_34", "skill_version": "2.0.0", "disclaimer": "Disclaimer: ChEMBL bioactivity values, molecular properties, and predicted data are aggregated from scientific literature and high-throughput screening assays. They are intended for research and informational purposes only and must be experimentally validated before medicinal, diagnostic, or clinical application."}, "query_context": {}, "molecule": {"molecule_chembl_id": "CHEMBL25", "pref_name": "ASPIRIN", "synonyms": ["Acetylsalicylic acid", "Aspirin", "Ecotrin", "Empirin", "2-Acetyloxybenzoic acid"], "molecule_type": "Small molecule", "max_phase": 4, "first_approval": 1899, "structure_type": "MOL", "chirality": 0, "dosed_ingredient": true, "black_box_warning": 0, "natural_product": 0, "first_in_class": 0, "prodrug": 0, "oral": true, "parenteral": true, "topical": false, "molecule_structures": {"canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O", "standard_inchi": "InChI=1S/C9H8O4/c1-6(10)13-8-5-3-2-4-7(8)9(11)12/h2-5H,1H3,(H,11,12)", "standard_inchi_key": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N"}, "molecule_properties": {"full_mwt": 180.16, "full_molformula": "C9H8O4", "mw_monoisotopic": 180.0423, "mw_freebase": 180.16, "alogp": 1.31, "hbd": 1, "hba": 3, "psa": 63.6, "rtb": 2, "ro5_violations": 0, "aromatic_rings": 1, "heavy_atoms": 13, "num_alerts": 0, "qed_weighted": 0.65, "np_likeness_score": -0.85}, "mechanisms": [{"mechanism_of_action": "Cyclooxygenase-1 inhibitor", "action_type": "INHIBITOR", "target_chembl_id": "CHEMBL221", "target_name": "Cyclooxygenase-1", "direct_interaction": true, "disease_efficacy": true}, {"mechanism_of_action": "Cyclooxygenase-2 inhibitor", "action_type": "INHIBITOR", "target_chembl_id": "CHEMBL230", "target_name": "Cyclooxygenase-2", "direct_interaction": true, "disease_efficacy": true}], "indications": [{"efo_term": "fever", "mesh_heading": "Fever", "max_phase_for_ind": 4, "atc_code": "N02BA01"}, {"efo_term": "pain", "mesh_heading": "Pain", "max_phase_for_ind": 4, "atc_code": "N02BA01"}, {"efo_term": "myocardial infarction", "mesh_heading": "Myocardial Infarction", "max_phase_for_ind": 4, "atc_code": "B01AC06"}], "_license_notice": "Data from the ChEMBL Database. Please review the licensing terms at https://www.ebi.ac.uk/chembl/"}, "activities": [{"activity_id": 318627, "assay_chembl_id": "CHEMBL674637", "target_chembl_id": "CHEMBL203", "target_pref_name": "Epidermal growth factor receptor erbB1", "target_organism": "Homo sapiens", "standard_type": "IC50", "standard_value": 0.5, "standard_units": "nM", "normalized_value_nM": 0.5, "standard_relation": "=", "pchembl_value": 9.3, "document_chembl_id": "CHEMBL1137932", "molecule_chembl_id": "CHEMBL25", "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O"}, {"activity_id": 318628, "assay_chembl_id": "CHEMBL674638", "target_chembl_id": "CHEMBL203", "target_pref_name": "Epidermal growth factor receptor erbB1", "target_organism": "Homo sapiens", "standard_type": "IC50", "standard_value": 14.0, "standard_units": "nM", "normalized_value_nM": 14.0, "standard_relation": "=", "pchembl_value": 7.85, "document_chembl_id": "CHEMBL1137932", "molecule_chembl_id": "CHEMBL25", "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O"}, {"activity_id": 318629, "assay_chembl_id": "CHEMBL829598", "target_chembl_id": "CHEMBL203", "target_pref_name": "Epidermal growth factor receptor erbB1", "target_organism": "Homo sapiens", "standard_type": "IC50", "standard_value": 85.0, "standard_units": "nM", "normalized_value_nM": 85.0, "standard_relation": "=", "pchembl_value": 7.07, "document_chembl_id": "CHEMBL1149221", "molecule_chembl_id": "CHEMBL25", "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O"}, {"activity_id": 318630, "assay_chembl_id": "CHEMBL829599", "target_chembl_id": "CHEMBL203", "target_pref_name": "Epidermal growth factor receptor erbB1", "target_organism": "Homo sapiens", "standard_type": "IC50", "standard_value": 450.0, "standard_units": "nM", "normalized_value_nM": 450.0, "standard_relation": "=", "pchembl_value": 6.35, "document_chembl_id": "CHEMBL1154321", "molecule_chembl_id": "CHEMBL25", "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O"}, {"activity_id": 318631, "assay_chembl_id": "CHEMBL830112", "target_chembl_id": "CHEMBL203", "target_pref_name": "Epidermal growth factor receptor erbB1", "target_organism": "Homo sapiens", "standard_type": "IC50", "standard_value": 2400.0, "standard_units": "nM", "normalized_value_nM": 2400.0, "standard_relation": "=", "pchembl_value": 5.62, "document_chembl_id": "CHEMBL1154321", "molecule_chembl_id": "CHEMBL25", "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O"}, {"activity_id": 318632, "assay_chembl_id": "CHEMBL830113", "target_chembl_id": "CHEMBL203", "target_pref_name": "Epidermal growth factor receptor erbB1", "target_organism": "Homo sapiens", "standard_type": "Ki", "standard_value": 18.0, "standard_units": "nM", "normalized_value_nM": 18.0, "standard_relation": "=", "pchembl_value": 7.74, "document_chembl_id": "CHEMBL1154321", "molecule_chembl_id": "CHEMBL25", "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O"}, {"activity_id": 318633, "assay_chembl_id": "CHEMBL830114", "target_chembl_id": "CHEMBL203", "target_pref_name": "Epidermal growth factor receptor erbB1", "target_organism": "Homo sapiens", "standard_type": "IC50", "standard_value": 15000.0, "standard_units": "nM", "normalized_value_nM": 15000.0, "standard_relation": ">", "pchembl_value": 4.82, "document_chembl_id": "CHEMBL1167823", "molecule_chembl_id": "CHEMBL25", "canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O"}], "similarities": [{"molecule_chembl_id": "CHEMBL25", "pref_name": "ASPIRIN", "similarity": 100.0, "max_phase": 4, "molecule_structures": {"canonical_smiles": "CC(=O)Oc1ccccc1C(=O)O", "standard_inchi_key": "BSYNRYMUTXBXSQ-UHFFFAOYSA-N"}, "molecule_properties": {"full_mwt": 180.16, "alogp": 1.31, "hbd": 1, "hba": 3, "psa": 63.6, "rtb": 2, "ro5_violations": 0}}, {"molecule_chembl_id": "CHEMBL26", "pref_name": "SALICYLIC ACID", "similarity": 91.2, "max_phase": 4, "molecule_structures": {"canonical_smiles": "O=C(O)c1ccccc1O", "standard_inchi_key": "YGSDEFSMJLZEOE-UHFFFAOYSA-N"}, "molecule_properties": {"full_mwt": 138.12, "alogp": 1.48, "hbd": 2, "hba": 2, "psa": 57.53, "rtb": 0, "ro5_violations": 0}}, {"molecule_chembl_id": "CHEMBL112", "pref_name": "DIFLUNISAL", "similarity": 86.4, "max_phase": 4, "molecule_structures": {"canonical_smiles": "O=C(O)c1ccc(-c2ccc(F)cc2F)cc1O", "standard_inchi_key": "HXXFSVIANLPOBG-UHFFFAOYSA-N"}, "molecule_properties": {"full_mwt": 250.2, "alogp": 3.42, "hbd": 2, "hba": 2, "psa": 57.53, "rtb": 1, "ro5_violations": 0}}, {"molecule_chembl_id": "CHEMBL1235", "pref_name": "SALSALATE", "similarity": 84.7, "max_phase": 4, "molecule_structures": {"canonical_smiles": "O=C(Oc1ccccc1C(=O)O)c1ccccc1O", "standard_inchi_key": "WKGDMHNKNIPBCA-UHFFFAOYSA-N"}, "molecule_properties": {"full_mwt": 258.23, "alogp": 2.76, "hbd": 2, "hba": 4, "psa": 83.83, "rtb": 3, "ro5_violations": 0}}, {"molecule_chembl_id": "CHEMBL501", "pref_name": "BENORYLATE", "similarity": 81.3, "max_phase": 4, "molecule_structures": {"canonical_smiles": "CC(=O)Nc1ccc(OC(=O)c2ccccc2OC(C)=O)cc1", "standard_inchi_key": "KNAHPPKUSKPBAG-UHFFFAOYSA-N"}, "molecule_properties": {"full_mwt": 313.31, "alogp": 2.37, "hbd": 1, "hba": 5, "psa": 78.43, "rtb": 4, "ro5_violations": 0}}]}
+{"metadata":{"title":"ASPIRIN (CHEMBL25) - Profile \u0026 Analytics","generated_at":"2026-12-15T19:00:37Z","chembl_release":"ChEMBL_34","skill_version":"2.0.0","disclaimer":"Disclaimer: ChEMBL bioactivity values, molecular properties, and predicted data are aggregated from scientific literature and high-throughput screening assays. They are intended for research and informational purposes only and must be experimentally validated before medicinal, diagnostic, or clinical application."},"query_context":{},"molecule":{"molecule_chembl_id":"CHEMBL25","pref_name":"ASPIRIN","synonyms":["Acetylsalicylic acid","Aspirin","Ecotrin","Empirin","2-Acetyloxybenzoic acid"],"molecule_type":"Small molecule","max_phase":4,"first_approval":1899,"structure_type":"MOL","chirality":0,"dosed_ingredient":true,"black_box_warning":0,"natural_product":0,"first_in_class":0,"prodrug":0,"oral":true,"parenteral":true,"topical":false,"molecule_structures":{"canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O","standard_inchi":"InChI=1S/C9H8O4/c1-6(10)13-8-5-3-2-4-7(8)9(11)12/h2-5H,1H3,(H,11,12)","standard_inchi_key":"BSYNRYMUTXBXSQ-UHFFFAOYSA-N"},"molecule_properties":{"full_mwt":180.16,"full_molformula":"C9H8O4","mw_monoisotopic":180.0423,"mw_freebase":180.16,"alogp":1.31,"hbd":1,"hba":3,"psa":63.6,"rtb":2,"ro5_violations":0,"aromatic_rings":1,"heavy_atoms":13,"num_alerts":0,"qed_weighted":0.65,"np_likeness_score":-0.85},"mechanisms":[{"mechanism_of_action":"Cyclooxygenase-1 inhibitor","action_type":"INHIBITOR","target_chembl_id":"CHEMBL221","target_name":"Cyclooxygenase-1","direct_interaction":true,"disease_efficacy":true},{"mechanism_of_action":"Cyclooxygenase-2 inhibitor","action_type":"INHIBITOR","target_chembl_id":"CHEMBL230","target_name":"Cyclooxygenase-2","direct_interaction":true,"disease_efficacy":true}],"indications":[{"efo_term":"fever","mesh_heading":"Fever","max_phase_for_ind":4,"atc_code":"N02BA01"},{"efo_term":"pain","mesh_heading":"Pain","max_phase_for_ind":4,"atc_code":"N02BA01"},{"efo_term":"myocardial infarction","mesh_heading":"Myocardial Infarction","max_phase_for_ind":4,"atc_code":"B01AC06"}],"_license_notice":"Data from the ChEMBL Database. Please review the licensing terms at https://www.ebi.ac.uk/chembl/"},"structures":{"has_3d":true,"sdf":"CHEMBL25\n  ChEMBL340918263D\n\n 21 21  0  0  0  0  0  0  0  0999 V2000\n   -1.7820    0.8520    0.1140 C   0  0  0  0  0  0  0  0  0  0  0  0\n   -0.4560    1.2580    0.1890 C   0  0  0  0  0  0  0  0  0  0  0  0\n    0.5730    0.3340    0.0540 C   0  0  0  0  0  0  0  0  0  0  0  0\n    0.2630   -0.9990   -0.1600 C   0  0  0  0  0  0  0  0  0  0  0  0\n   -1.0650   -1.4080   -0.2370 C   0  0  0  0  0  0  0  0  0  0  0  0\n   -2.0910   -0.4820   -0.1000 C   0  0  0  0  0  0  0  0  0  0  0  0\n    1.9890    0.8090    0.1440 C   0  0  0  0  0  0  0  0  0  0  0  0\n    2.9210   -0.1580    0.0210 O   0  0  0  0  0  0  0  0  0  0  0  0\n    2.2610    1.9890    0.3270 O   0  0  0  0  0  0  0  0  0  0  0  0\n    1.3280   -1.9280   -0.3120 O   0  0  0  0  0  0  0  0  0  0  0  0\n    1.1570   -3.2380   -0.5480 C   0  0  0  0  0  0  0  0  0  0  0  0\n    0.1040   -3.7920   -0.7840 O   0  0  0  0  0  0  0  0  0  0  0  0\n    2.4830   -3.9570   -0.4930 C   0  0  0  0  0  0  0  0  0  0  0  0\n   -2.5830    1.5790    0.2200 H   0  0  0  0  0  0  0  0  0  0  0  0\n   -0.2180    2.3020    0.3540 H   0  0  0  0  0  0  0  0  0  0  0  0\n   -1.3060   -2.4490   -0.4070 H   0  0  0  0  0  0  0  0  0  0  0  0\n   -3.1310   -0.7960   -0.1610 H   0  0  0  0  0  0  0  0  0  0  0  0\n    3.8340    0.1690    0.0880 H   0  0  0  0  0  0  0  0  0  0  0  0\n    2.3550   -5.0190   -0.6970 H   0  0  0  0  0  0  0  0  0  0  0  0\n    3.1780   -3.5350   -1.2220 H   0  0  0  0  0  0  0  0  0  0  0  0\n    2.9060   -3.8380    0.5080 H   0  0  0  0  0  0  0  0  0  0  0  0\n  1  2  2  0\n  2  3  1  0\n  3  4  2  0\n  4  5  1  0\n  5  6  2  0\n  6  1  1  0\n  3  7  1  0\n  7  8  1  0\n  7  9  2  0\n  4 10  1  0\n 10 11  1  0\n 11 12  2  0\n 11 13  1  0\n  1 14  1  0\n  2 15  1  0\n  5 16  1  0\n  6 17  1  0\n  8 18  1  0\n 13 19  1  0\n 13 20  1  0\n 13 21  1  0\nM  END\n\u003e \u003cCHEMBL_ID\u003e\nCHEMBL25\n\n\u003e \u003cPREF_NAME\u003e\nASPIRIN\n\n\u003e \u003cFULL_MWT\u003e\n180.16\n\n$$$$\n","svg":"\u003csvg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 440 320\" width=\"100%\" height=\"100%\" shape-rendering=\"geometricPrecision\"\u003e\n  \u003cdefs\u003e\n    \u003cstyle\u003e\n      .chem-bond { stroke: #1C1917; stroke-linecap: round; stroke-linejoin: round; }\n      .chem-bond-double { stroke: #1C1917; stroke-linecap: round; }\n      .chem-ring-fill { fill: rgba(13, 148, 136, 0.10); }\n      html.dark .chem-bond, html.dark .chem-bond-double { stroke: #ECE8E2; }\n      html.dark .chem-ring-fill { fill: rgba(13, 148, 136, 0.18); }\n    \u003c/style\u003e\n  \u003c/defs\u003e\n\n  \u003crect width=\"100%\" height=\"100%\" fill=\"transparent\"/\u003e\n\n  \u003c!-- Benzene ring subtle fill --\u003e\n  \u003cpolygon points=\"110,140 150,115 190,140 190,185 150,210 110,185\" class=\"chem-ring-fill\"/\u003e\n\n  \u003c!-- Benzene ring skeletal bonds --\u003e\n  \u003cpolygon points=\"110,140 150,115 190,140 190,185 150,210 110,185\" class=\"chem-bond\" stroke-width=\"2.6\" fill=\"none\"/\u003e\n  \u003c!-- Alternating inner double bonds --\u003e\n  \u003cline x1=\"150\" y1=\"124\" x2=\"182\" y2=\"144\" class=\"chem-bond-double\" stroke-width=\"1.8\"/\u003e\n  \u003cline x1=\"182\" y1=\"180\" x2=\"150\" y2=\"200\" class=\"chem-bond-double\" stroke-width=\"1.8\"/\u003e\n  \u003cline x1=\"118\" y1=\"180\" x2=\"118\" y2=\"145\" class=\"chem-bond-double\" stroke-width=\"1.8\"/\u003e\n\n  \u003c!-- Aromatic Ring Center Inscription --\u003e\n  \u003ccircle cx=\"150\" cy=\"162.5\" r=\"24\" fill=\"none\" stroke=\"rgba(13, 148, 136, 0.45)\" stroke-width=\"1.5\" stroke-dasharray=\"3,3\"/\u003e\n\n  \u003c!-- 1. Carboxyl Group at C1 (190, 140) --\u003e\n  \u003cline x1=\"190\" y1=\"140\" x2=\"240\" y2=\"112\" class=\"chem-bond\" stroke-width=\"2.6\"/\u003e\n\n  \u003c!-- Carbonyl =O --\u003e\n  \u003cline x1=\"237\" y1=\"110\" x2=\"237\" y2=\"68\" stroke=\"#E11D48\" stroke-width=\"2.6\"/\u003e\n  \u003cline x1=\"243\" y1=\"110\" x2=\"243\" y2=\"68\" stroke=\"#E11D48\" stroke-width=\"2.6\"/\u003e\n  \u003ccircle cx=\"240\" cy=\"56\" r=\"13\" fill=\"rgba(225, 29, 72, 0.14)\"/\u003e\n  \u003ctext x=\"240\" y=\"62\" font-family=\"'IBM Plex Mono', monospace\" font-size=\"16\" font-weight=\"600\" fill=\"#E11D48\" text-anchor=\"middle\"\u003eO\u003c/text\u003e\n\n  \u003c!-- Hydroxyl -OH --\u003e\n  \u003cline x1=\"240\" y1=\"112\" x2=\"282\" y2=\"134\" class=\"chem-bond\" stroke-width=\"2.6\"/\u003e\n  \u003ccircle cx=\"298\" cy=\"140\" r=\"15\" fill=\"rgba(225, 29, 72, 0.14)\"/\u003e\n  \u003ctext x=\"298\" y=\"145\" font-family=\"'IBM Plex Mono', monospace\" font-size=\"15\" font-weight=\"600\" fill=\"#E11D48\" text-anchor=\"middle\"\u003eOH\u003c/text\u003e\n\n  \u003c!-- 2. Acetoxy Group at C2 (190, 185) --\u003e\n  \u003cline x1=\"190\" y1=\"185\" x2=\"235\" y2=\"210\" class=\"chem-bond\" stroke-width=\"2.6\"/\u003e\n\n  \u003c!-- Ester Oxygen -O- --\u003e\n  \u003ccircle cx=\"244\" cy=\"214\" r=\"13\" fill=\"rgba(217, 119, 6, 0.16)\"/\u003e\n  \u003ctext x=\"244\" y=\"219\" font-family=\"'IBM Plex Mono', monospace\" font-size=\"15\" font-weight=\"600\" fill=\"#D97706\" text-anchor=\"middle\"\u003eO\u003c/text\u003e\n\n  \u003c!-- Ester bond to Acetyl Carbon --\u003e\n  \u003cline x1=\"256\" y1=\"216\" x2=\"295\" y2=\"234\" class=\"chem-bond\" stroke-width=\"2.6\"/\u003e\n\n  \u003c!-- Acetyl Carbonyl =O (pointing down) --\u003e\n  \u003cline x1=\"292\" y1=\"235\" x2=\"292\" y2=\"272\" stroke=\"#E11D48\" stroke-width=\"2.6\"/\u003e\n  \u003cline x1=\"298\" y1=\"235\" x2=\"298\" y2=\"272\" stroke=\"#E11D48\" stroke-width=\"2.6\"/\u003e\n  \u003ccircle cx=\"295\" cy=\"282\" r=\"13\" fill=\"rgba(225, 29, 72, 0.14)\"/\u003e\n  \u003ctext x=\"295\" y=\"288\" font-family=\"'IBM Plex Mono', monospace\" font-size=\"16\" font-weight=\"600\" fill=\"#E11D48\" text-anchor=\"middle\"\u003eO\u003c/text\u003e\n\n  \u003c!-- Acetyl Methyl -CH3 (pointing right) --\u003e\n  \u003cline x1=\"295\" y1=\"234\" x2=\"340\" y2=\"212\" class=\"chem-bond\" stroke-width=\"2.6\"/\u003e\n  \u003ccircle cx=\"362\" cy=\"206\" r=\"18\" fill=\"rgba(79, 70, 229, 0.14)\"/\u003e\n  \u003ctext x=\"362\" y=\"211\" font-family=\"'IBM Plex Mono', monospace\" font-size=\"14\" font-weight=\"600\" fill=\"#4F46E5\" text-anchor=\"middle\"\u003eCH\u003ctspan font-size=\"11\" dy=\"3\"\u003e3\u003c/tspan\u003e\u003c/text\u003e\n\u003c/svg\u003e\n"},"bioactivities":[{"activity_id":318627,"assay_chembl_id":"CHEMBL674637","target_chembl_id":"CHEMBL203","target_pref_name":"Epidermal growth factor receptor erbB1","target_organism":"Homo sapiens","standard_type":"IC50","standard_value":0.5,"standard_units":"nM","normalized_value_nM":0.5,"standard_relation":"=","pchembl_value":9.3,"document_chembl_id":"CHEMBL1137932","molecule_chembl_id":"CHEMBL25","canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O"},{"activity_id":318628,"assay_chembl_id":"CHEMBL674638","target_chembl_id":"CHEMBL203","target_pref_name":"Epidermal growth factor receptor erbB1","target_organism":"Homo sapiens","standard_type":"IC50","standard_value":14.0,"standard_units":"nM","normalized_value_nM":14.0,"standard_relation":"=","pchembl_value":7.85,"document_chembl_id":"CHEMBL1137932","molecule_chembl_id":"CHEMBL25","canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O"},{"activity_id":318629,"assay_chembl_id":"CHEMBL829598","target_chembl_id":"CHEMBL203","target_pref_name":"Epidermal growth factor receptor erbB1","target_organism":"Homo sapiens","standard_type":"IC50","standard_value":85.0,"standard_units":"nM","normalized_value_nM":85.0,"standard_relation":"=","pchembl_value":7.07,"document_chembl_id":"CHEMBL1149221","molecule_chembl_id":"CHEMBL25","canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O"},{"activity_id":318630,"assay_chembl_id":"CHEMBL829599","target_chembl_id":"CHEMBL203","target_pref_name":"Epidermal growth factor receptor erbB1","target_organism":"Homo sapiens","standard_type":"IC50","standard_value":450.0,"standard_units":"nM","normalized_value_nM":450.0,"standard_relation":"=","pchembl_value":6.35,"document_chembl_id":"CHEMBL1154321","molecule_chembl_id":"CHEMBL25","canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O"},{"activity_id":318631,"assay_chembl_id":"CHEMBL830112","target_chembl_id":"CHEMBL203","target_pref_name":"Epidermal growth factor receptor erbB1","target_organism":"Homo sapiens","standard_type":"IC50","standard_value":2400.0,"standard_units":"nM","normalized_value_nM":2400.0,"standard_relation":"=","pchembl_value":5.62,"document_chembl_id":"CHEMBL1154321","molecule_chembl_id":"CHEMBL25","canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O"},{"activity_id":318632,"assay_chembl_id":"CHEMBL830113","target_chembl_id":"CHEMBL203","target_pref_name":"Epidermal growth factor receptor erbB1","target_organism":"Homo sapiens","standard_type":"Ki","standard_value":18.0,"standard_units":"nM","normalized_value_nM":18.0,"standard_relation":"=","pchembl_value":7.74,"document_chembl_id":"CHEMBL1154321","molecule_chembl_id":"CHEMBL25","canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O"},{"activity_id":318633,"assay_chembl_id":"CHEMBL830114","target_chembl_id":"CHEMBL203","target_pref_name":"Epidermal growth factor receptor erbB1","target_organism":"Homo sapiens","standard_type":"IC50","standard_value":15000.0,"standard_units":"nM","normalized_value_nM":15000.0,"standard_relation":"\u003e","pchembl_value":4.82,"document_chembl_id":"CHEMBL1167823","molecule_chembl_id":"CHEMBL25","canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O"}],"mechanisms":[{"mechanism_of_action":"Cyclooxygenase-1 inhibitor","action_type":"INHIBITOR","target_chembl_id":"CHEMBL221","target_name":"Cyclooxygenase-1","direct_interaction":true,"disease_efficacy":true}],"indications":[{"efo_term":"pain","mesh_heading":"Pain","max_phase_for_ind":4},{"efo_term":"fever","mesh_heading":"Fever","max_phase_for_ind":4}],"similarities":[{"molecule_chembl_id":"CHEMBL25","pref_name":"ASPIRIN","similarity":100.0,"max_phase":4,"molecule_structures":{"canonical_smiles":"CC(=O)Oc1ccccc1C(=O)O","standard_inchi_key":"BSYNRYMUTXBXSQ-UHFFFAOYSA-N"},"molecule_properties":{"full_mwt":180.16,"alogp":1.31,"hbd":1,"hba":3,"psa":63.6,"rtb":2,"ro5_violations":0}},{"molecule_chembl_id":"CHEMBL26","pref_name":"SALICYLIC ACID","similarity":91.2,"max_phase":4,"molecule_structures":{"canonical_smiles":"O=C(O)c1ccccc1O","standard_inchi_key":"YGSDEFSMJLZEOE-UHFFFAOYSA-N"},"molecule_properties":{"full_mwt":138.12,"alogp":1.48,"hbd":2,"hba":2,"psa":57.53,"rtb":0,"ro5_violations":0}},{"molecule_chembl_id":"CHEMBL112","pref_name":"DIFLUNISAL","similarity":86.4,"max_phase":4,"molecule_structures":{"canonical_smiles":"O=C(O)c1ccc(-c2ccc(F)cc2F)cc1O","standard_inchi_key":"HXXFSVIANLPOBG-UHFFFAOYSA-N"},"molecule_properties":{"full_mwt":250.2,"alogp":3.42,"hbd":2,"hba":2,"psa":57.53,"rtb":1,"ro5_violations":0}},{"molecule_chembl_id":"CHEMBL1235","pref_name":"SALSALATE","similarity":84.7,"max_phase":4,"molecule_structures":{"canonical_smiles":"O=C(Oc1ccccc1C(=O)O)c1ccccc1O","standard_inchi_key":"WKGDMHNKNIPBCA-UHFFFAOYSA-N"},"molecule_properties":{"full_mwt":258.23,"alogp":2.76,"hbd":2,"hba":4,"psa":83.83,"rtb":3,"ro5_violations":0}},{"molecule_chembl_id":"CHEMBL501","pref_name":"BENORYLATE","similarity":81.3,"max_phase":4,"molecule_structures":{"canonical_smiles":"CC(=O)Nc1ccc(OC(=O)c2ccccc2OC(C)=O)cc1","standard_inchi_key":"KNAHPPKUSKPBAG-UHFFFAOYSA-N"},"molecule_properties":{"full_mwt":313.31,"alogp":2.37,"hbd":1,"hba":5,"psa":78.43,"rtb":4,"ro5_violations":0}}]}
   </script>
 
   <!-- Client-Side Interactive State & Visualization Engine -->
   <script>
     // =========================================================================
-    // 1. Safe Theme Management (Sandboxed Iframe & Standard Browser Compatible)
+    // 1. Safe Theme Management, Shared Helpers & XML Escaping
     // =========================================================================
-    let viewer3D = null;
-    let draw3DConformer = null;
-    let renderPhysicsNetwork = null;
+    const XML_ESCAPE_MAP = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    };
+
+    function escapeXml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, c => XML_ESCAPE_MAP[c]);
+    }
+
+    function clampZoom(val, factor, min, max) {
+      return Math.min(max, Math.max(min, +(val * factor).toFixed(3)));
+    }
+
+    function syncToggleButtonGroup(selector, dataAttr, activeValue) {
+      document.querySelectorAll(selector).forEach(btn => {
+        const isSelected = btn.getAttribute(dataAttr) === activeValue;
+        btn.classList.toggle('active', isSelected);
+        btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      });
+    }
 
     function safeGetStorage(key) {
       try {
@@ -1780,39 +1813,69 @@ $$$$
       }
     }
 
-    function applyThemeState(isDark) {
+    const THEME_STORAGE_KEY = 'chembl-theme';
+    const THEME_BTN_SELECTOR = '#themeSelector .theme-selector-btn';
+    let currentThemeMode = 'system';
+
+    function normalizeThemeMode(mode) {
+      return mode === 'light' || mode === 'dark' || mode === 'system' ? mode : 'system';
+    }
+
+    function getSystemDarkMediaQuery() {
+      return window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    }
+
+    function resolveEffectiveDark(mode, prefersDarkOverride) {
+      if (mode === 'dark') return true;
+      if (mode === 'light') return false;
+      if (typeof prefersDarkOverride === 'boolean') return prefersDarkOverride;
+      const mql = getSystemDarkMediaQuery();
+      return Boolean(mql && mql.matches);
+    }
+
+    function updateThemeButtons(mode) {
+      syncToggleButtonGroup(THEME_BTN_SELECTOR, 'data-theme', mode);
+    }
+
+    function applyThemeMode(mode, options) {
+      const opts = options || {};
+      const normalized = normalizeThemeMode(mode);
+      currentThemeMode = normalized;
+      if (opts.persist) {
+        safeSetStorage(THEME_STORAGE_KEY, normalized);
+      }
+      const isDark = resolveEffectiveDark(normalized, opts.prefersDarkOverride);
       const htmlEl = document.documentElement;
       htmlEl.classList.toggle('dark', isDark);
       htmlEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
+      htmlEl.setAttribute('data-theme-mode', normalized);
       if (document.body) {
         document.body.classList.toggle('dark', isDark);
       }
-      if (viewer3D && typeof viewer3D.setBackgroundColor === 'function') {
-        try {
-          viewer3D.setBackgroundColor(isDark ? '#16171D' : '#FFFFFF');
-          viewer3D.render();
-        } catch (e) {}
-      }
-      if (typeof draw3DConformer === 'function') {
-        draw3DConformer();
-      }
-      if (typeof renderPhysicsNetwork === 'function') {
-        renderPhysicsNetwork();
-      }
-    }
-
-    function toggleTheme() {
-      const htmlEl = document.documentElement;
-      const isDark = !htmlEl.classList.contains('dark');
-      safeSetStorage('chembl-theme', isDark ? 'dark' : 'light');
-      applyThemeState(isDark);
+      updateThemeButtons(normalized);
     }
 
     (function initTheme() {
-      const savedTheme = safeGetStorage('chembl-theme');
-      const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const isDark = savedTheme === 'dark' || (!savedTheme && prefersDark);
-      applyThemeState(Boolean(isDark));
+      applyThemeMode(safeGetStorage(THEME_STORAGE_KEY), { persist: false });
+
+      document.querySelectorAll(THEME_BTN_SELECTOR).forEach(btn => {
+        btn.addEventListener('click', () => {
+          applyThemeMode(btn.getAttribute('data-theme'), { persist: true });
+        });
+      });
+
+      const mediaQuery = getSystemDarkMediaQuery();
+      if (!mediaQuery) return;
+      const onSystemThemeChange = e => {
+        if (currentThemeMode !== 'system') return;
+        const override = e && typeof e.matches === 'boolean' ? e.matches : undefined;
+        applyThemeMode('system', { persist: false, prefersDarkOverride: override });
+      };
+      if (typeof mediaQuery.addEventListener === 'function') {
+        mediaQuery.addEventListener('change', onSystemThemeChange);
+      } else if (typeof mediaQuery.addListener === 'function') {
+        mediaQuery.addListener(onSystemThemeChange);
+      }
     })();
 
     function exportDataJSON() {
@@ -1836,44 +1899,49 @@ $$$$
       hist: 'hist-svg-container'
     };
 
-    const viewFallbackIds = {
-      chem2d: 'chem2d-viewport',
-      radar: 'radar-viewport',
-      hist: 'hist-viewport'
-    };
-
     const viewTransforms = {
       chem2d: { scale: 1.0, tx: 0, ty: 0 },
       radar: { scale: 1.0, tx: 0, ty: 0 },
       hist: { scale: 1.0, tx: 0, ty: 0 }
     };
 
-    function getTargetContainer(target) {
-      const primaryId = viewContainers[target];
-      const fallbackId = viewFallbackIds[target];
-      return (primaryId && document.getElementById(primaryId)) ||
-             (fallbackId && document.getElementById(fallbackId)) ||
-             null;
+    const viewElements = {};
+    let activePanTarget = null;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panFramePending = false;
+    let panListenersBound = false;
+
+    function getTargetElements(target) {
+      let cached = viewElements[target];
+      if (!cached) {
+        const id = viewContainers[target];
+        const container = id ? document.getElementById(id) : null;
+        if (!container) return null;
+        const svg = container.querySelector('svg');
+        if (svg) svg.style.transformOrigin = 'center center';
+        cached = { container, svg };
+        viewElements[target] = cached;
+      }
+      return cached;
     }
 
-    function applyViewTransform(target) {
-      const container = getTargetContainer(target);
-      if (!container) return;
-      const svg = container.querySelector('svg');
-      const st = viewTransforms[target] || { scale: 1.0, tx: 0, ty: 0 };
-      container.setAttribute('data-zoom', String(st.scale));
-      if (svg) {
-        svg.style.transformOrigin = 'center center';
-        svg.style.transition = 'transform 0.14s ease-out';
-        svg.style.transform = 'translate(' + st.tx.toFixed(1) + 'px, ' + st.ty.toFixed(1) + 'px) scale(' + st.scale.toFixed(3) + ')';
+    function applyViewTransform(target, isDragging) {
+      const els = getTargetElements(target);
+      if (!els) return;
+      const st = viewTransforms[target];
+      els.container.setAttribute('data-zoom', String(st.scale));
+      if (els.svg) {
+        els.svg.style.transition = isDragging ? 'none' : 'transform 0.14s ease-out';
+        els.svg.style.transform = `translate(${st.tx.toFixed(1)}px, ${st.ty.toFixed(1)}px) scale(${st.scale.toFixed(3)})`;
       }
     }
 
     function zoomView(target, factor) {
       const st = viewTransforms[target];
       if (!st) return;
-      st.scale = Math.min(4.0, Math.max(0.4, +(st.scale * factor).toFixed(3)));
-      applyViewTransform(target);
+      st.scale = clampZoom(st.scale, factor, 0.4, 4.0);
+      applyViewTransform(target, false);
     }
 
     function resetView(target) {
@@ -1882,116 +1950,144 @@ $$$$
       st.scale = 1.0;
       st.tx = 0;
       st.ty = 0;
-      applyViewTransform(target);
+      applyViewTransform(target, false);
     }
 
     function initInteractivePanZoom() {
       Object.keys(viewContainers).forEach(target => {
-        const container = getTargetContainer(target);
-        if (!container) return;
+        const els = getTargetElements(target);
+        if (!els) return;
+        const { container } = els;
         container.setAttribute('data-zoom', '1');
-        let dragging = false;
-        let startX = 0;
-        let startY = 0;
+        if (container.__panZoomBound) return;
+        container.__panZoomBound = true;
 
         container.addEventListener('wheel', e => {
           e.preventDefault();
-          const factor = e.deltaY < 0 ? 1.12 : 0.89;
-          zoomView(target, factor);
+          zoomView(target, e.deltaY < 0 ? 1.12 : 0.89);
         }, { passive: false });
 
         container.addEventListener('mousedown', e => {
-          dragging = true;
-          startX = e.clientX;
-          startY = e.clientY;
+          activePanTarget = target;
+          panStartX = e.clientX;
+          panStartY = e.clientY;
         });
+      });
 
-        window.addEventListener('mousemove', e => {
-          if (!dragging) return;
-          const dx = e.clientX - startX;
-          const dy = e.clientY - startY;
-          startX = e.clientX;
-          startY = e.clientY;
-          viewTransforms[target].tx += dx;
-          viewTransforms[target].ty += dy;
-          applyViewTransform(target);
-        });
+      if (panListenersBound) return;
+      panListenersBound = true;
 
-        window.addEventListener('mouseup', () => {
-          dragging = false;
-        });
+      window.addEventListener('mousemove', e => {
+        if (!activePanTarget) return;
+        const st = viewTransforms[activePanTarget];
+        st.tx += e.clientX - panStartX;
+        st.ty += e.clientY - panStartY;
+        panStartX = e.clientX;
+        panStartY = e.clientY;
+        if (!panFramePending) {
+          const target = activePanTarget;
+          panFramePending = true;
+          requestAnimationFrame(() => {
+            panFramePending = false;
+            applyViewTransform(target, true);
+          });
+        }
+      });
+
+      window.addEventListener('mouseup', () => {
+        activePanTarget = null;
       });
     }
 
     // =========================================================================
     // 3. Structural Data Diagram (3D Conformer Interactive Projection Engine)
     // =========================================================================
+    const ELEMENT_COLORS = {
+      C: '#0D9488',
+      O: '#E11D48',
+      N: '#4F46E5',
+      H: '#787774',
+      S: '#D97706',
+      P: '#D97706',
+      F: '#059669',
+      Cl: '#059669',
+      Br: '#D97706',
+      I: '#4F46E5'
+    };
+    const ATOM_BASE_RADIUS = { H: 4.2, C: 6.8 };
+    const DEFAULT_3D_STATE = { style: 'ballstick', zoom: 1.0, rotX: 0.35, rotY: 0.45 };
+
+    let draw3DConformer = null;
     let isSpinning3D = false;
+    let isDragging3D = false;
+    let spinTimer3D = null;
+    let last3DX = 0;
+    let last3DY = 0;
+    let drag3DFramePending = false;
+    let listeners3DBound = false;
     let state3D = {
-      style: 'ballstick',
-      zoom: 1.0,
-      rotX: 0.35,
-      rotY: 0.45,
+      ...DEFAULT_3D_STATE,
       atoms: [],
       bonds: [],
       cx: 0,
       cy: 0,
       cz: 0
     };
-    let spinTimer3D = null;
 
-    const DEFAULT_ASPIRIN_SDF = [
-      "CHEMBL25",
-      "  RDKit          3D",
-      "",
-      " 21 21  0  0  0  0  0  0  0  0999 V2000",
-      "   -0.9616   -0.0887   -0.2584 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -0.5976   -1.4259   -0.4150 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    0.7289   -1.7616   -0.2117 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    1.6824   -0.7850    0.1554 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    1.3093    0.5469    0.3117 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -0.0151    0.9168    0.1068 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -0.3704    2.3364    0.2913 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -1.6669    2.6465   -0.0007 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    0.4363    3.1670    0.6865 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -2.2961    0.2547   -0.4851 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -3.2185   -0.4357    0.2393 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -4.4842    0.3475   -0.0084 C   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -2.9999   -1.5173    0.7335 O   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -1.3323   -2.1866   -0.7001 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    1.0189   -2.8090   -0.3340 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    2.7241   -1.0592    0.3188 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "    2.0492    1.3095    0.5976 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -1.8596    3.6062    0.1345 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -5.3025   -0.2392    0.4357 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -4.4063    1.3340    0.4716 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "   -4.6548    0.4705   -1.0877 H   0  0  0  0  0  0  0  0  0  0  0  0",
-      "  1  2  2  0  0  0  0",
-      "  2  3  1  0  0  0  0",
-      "  3  4  2  0  0  0  0",
-      "  4  5  1  0  0  0  0",
-      "  5  6  2  0  0  0  0",
-      "  6  1  1  0  0  0  0",
-      "  6  7  1  0  0  0  0",
-      "  7  8  1  0  0  0  0",
-      "  7  9  2  0  0  0  0",
-      "  1 10  1  0  0  0  0",
-      " 10 11  1  0  0  0  0",
-      " 11 12  1  0  0  0  0",
-      " 11 13  2  0  0  0  0",
-      "  2 14  1  0  0  0  0",
-      "  3 15  1  0  0  0  0",
-      "  4 16  1  0  0  0  0",
-      "  5 17  1  0  0  0  0",
-      "  8 18  1  0  0  0  0",
-      " 12 19  1  0  0  0  0",
-      " 12 20  1  0  0  0  0",
-      " 12 21  1  0  0  0  0",
-      "M  END"
-    ].join('\n');
+    function getElementColor(elem) {
+      // Guard against prototype keys (e.g. 'toString') from untrusted SDF element symbols.
+      return Object.prototype.hasOwnProperty.call(ELEMENT_COLORS, elem) ? ELEMENT_COLORS[elem] : '#0D9488';
+    }
 
-    function parseSdfAtomsAndBonds(sdf) {
-      const lines = sdf.split(/\r?\n/);
+    function getAtomBaseRadius(elem) {
+      return Object.prototype.hasOwnProperty.call(ATOM_BASE_RADIUS, elem) ? ATOM_BASE_RADIUS[elem] : 7.8;
+    }
+
+    function stopSpin3D() {
+      if (spinTimer3D !== null) {
+        clearInterval(spinTimer3D);
+        spinTimer3D = null;
+      }
+    }
+
+    function parseV3000Sdf(lines) {
+      const atoms = [];
+      const bonds = [];
+      const idToIndex = {};
+      let section = '';
+
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (line.includes('BEGIN ATOM')) { section = 'atom'; continue; }
+        if (line.includes('END ATOM')) { section = ''; continue; }
+        if (line.includes('BEGIN BOND')) { section = 'bond'; continue; }
+        if (line.includes('END BOND')) { section = ''; continue; }
+        if (!section || !line.startsWith('M  V30 ')) continue;
+
+        const tokens = line.slice(7).trim().split(/\s+/);
+        if (section === 'atom' && tokens.length >= 5) {
+          const atomIdx = parseInt(tokens[0], 10);
+          const elem = tokens[1] || 'C';
+          const x = parseFloat(tokens[2]);
+          const y = parseFloat(tokens[3]);
+          const z = parseFloat(tokens[4]);
+          if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+            idToIndex[atomIdx] = atoms.length;
+            atoms.push({ x, y, z, elem });
+          }
+        } else if (section === 'bond' && tokens.length >= 4) {
+          const order = parseInt(tokens[1], 10) || 1;
+          const a1 = idToIndex[parseInt(tokens[2], 10)];
+          const a2 = idToIndex[parseInt(tokens[3], 10)];
+          if (a1 !== undefined && a2 !== undefined) {
+            bonds.push({ a1, a2, order });
+          }
+        }
+      }
+      return { atoms, bonds };
+    }
+
+    function parseV2000Sdf(lines) {
       const atoms = [];
       const bonds = [];
       let countsLineIdx = -1;
@@ -2002,6 +2098,7 @@ $$$$
         }
       }
       if (countsLineIdx === -1) return { atoms, bonds };
+
       const numAtoms = parseInt(lines[countsLineIdx].substring(0, 3).trim(), 10) || 0;
       const numBonds = parseInt(lines[countsLineIdx].substring(3, 6).trim(), 10) || 0;
       for (let i = 1; i <= numAtoms; i++) {
@@ -2011,7 +2108,7 @@ $$$$
         const y = parseFloat(line.substring(10, 20).trim());
         const z = parseFloat(line.substring(20, 30).trim());
         const elem = line.substring(31, 34).trim() || 'C';
-        if (!Number.isNaN(x) && !Number.isNaN(y) && !Number.isNaN(z)) {
+        if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
           atoms.push({ x, y, z, elem });
         }
       }
@@ -2026,36 +2123,118 @@ $$$$
       return { atoms, bonds };
     }
 
+    function parseSdfAtomsAndBonds(sdf) {
+      const lines = sdf.split(/\r?\n/);
+      return sdf.includes('V3000') ? parseV3000Sdf(lines) : parseV2000Sdf(lines);
+    }
+
+    function renderBondLine(x1, y1, x2, y2, color, width) {
+      return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${color}" stroke-opacity="0.78" stroke-width="${width.toFixed(1)}" stroke-linecap="round"/>`;
+    }
+
+    function renderConformerSvg(svgEl) {
+      const vw = 360;
+      const vh = 256;
+      const cw = vw / 2;
+      const ch = vh / 2;
+      const baseScale = (Math.min(vw, vh) / 6.8) * state3D.zoom;
+
+      const cosY = Math.cos(state3D.rotY);
+      const sinY = Math.sin(state3D.rotY);
+      const cosX = Math.cos(state3D.rotX);
+      const sinX = Math.sin(state3D.rotX);
+
+      const proj = state3D.atoms.map(a => {
+        const x1 = a.dx * cosY + a.dz * sinY;
+        const z1 = -a.dx * sinY + a.dz * cosY;
+        const y2 = a.dy * cosX - z1 * sinX;
+        const z2 = a.dy * sinX + z1 * cosX;
+        return {
+          px: cw + x1 * baseScale,
+          py: ch - y2 * baseScale,
+          pz: z2,
+          elem: a.elem,
+          color: a.color,
+          baseRadius: a.baseRadius,
+          escapedElem: a.escapedElem
+        };
+      });
+
+      const parts = [];
+
+      if (state3D.style === 'surface') {
+        for (const a of proj) {
+          const surfR = (a.elem === 'H' ? 16 : 24) * state3D.zoom;
+          parts.push(`<circle cx="${a.px.toFixed(1)}" cy="${a.py.toFixed(1)}" r="${surfR.toFixed(1)}" fill="${a.color}" fill-opacity="0.16"/>`);
+        }
+      }
+
+      if (state3D.style !== 'sphere') {
+        const strokeW = (state3D.style === 'stick' ? 3.8 : 2.4) * Math.sqrt(state3D.zoom);
+        for (const b of state3D.bonds) {
+          const p1 = proj[b.a1];
+          const p2 = proj[b.a2];
+          if (!p1 || !p2) continue;
+          if (b.order === 2) {
+            const dx = p2.px - p1.px;
+            const dy = p2.py - p1.py;
+            const len = Math.hypot(dx, dy) || 1;
+            const ox = (-dy / len) * 2.2;
+            const oy = (dx / len) * 2.2;
+            const dblW = strokeW * 0.72;
+            parts.push(renderBondLine(p1.px + ox, p1.py + oy, p2.px + ox, p2.py + oy, p1.color, dblW));
+            parts.push(renderBondLine(p1.px - ox, p1.py - oy, p2.px - ox, p2.py - oy, p1.color, dblW));
+          } else {
+            parts.push(renderBondLine(p1.px, p1.py, p2.px, p2.py, p1.color, strokeW));
+          }
+        }
+      }
+
+      const radiusScale = state3D.style === 'stick' ? 0.55 : (state3D.style === 'sphere' ? 1.85 : 1.0);
+      proj.sort((a, b) => a.pz - b.pz);
+      for (const a of proj) {
+        const r = Math.max(2.2, a.baseRadius * radiusScale * state3D.zoom);
+        parts.push(`<circle cx="${a.px.toFixed(1)}" cy="${a.py.toFixed(1)}" r="${r.toFixed(1)}" fill="${a.color}" stroke="var(--bg-surface)" stroke-width="1.3"/>`);
+        if (a.elem !== 'C' && a.elem !== 'H' && state3D.style !== 'stick') {
+          parts.push(`<text x="${a.px.toFixed(1)}" y="${(a.py + 3.2).toFixed(1)}" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" text-anchor="middle">${a.escapedElem}</text>`);
+        }
+      }
+
+      svgEl.innerHTML = parts.join('');
+    }
+
     function init3DViewer() {
+      stopSpin3D();
       const container = document.getElementById('mol-3d-viewer');
       if (!container) return;
 
       const sdfEl = document.getElementById('sdf-data');
-      let sdfCoords = sdfEl ? sdfEl.textContent.trim() : '';
-      if (!sdfCoords || !sdfCoords.includes('V2000')) {
-        sdfCoords = DEFAULT_ASPIRIN_SDF;
-      }
-
-      const parsed = parseSdfAtomsAndBonds(sdfCoords);
+      const sdfCoords = sdfEl ? sdfEl.textContent.trim() : '';
+      const parsed = sdfCoords ? parseSdfAtomsAndBonds(sdfCoords) : { atoms: [], bonds: [] };
       state3D.atoms = parsed.atoms;
       state3D.bonds = parsed.bonds;
 
       if (state3D.atoms.length === 0) {
-        const fallbackParsed = parseSdfAtomsAndBonds(DEFAULT_ASPIRIN_SDF);
-        state3D.atoms = fallbackParsed.atoms;
-        state3D.bonds = fallbackParsed.bonds;
+        container.setAttribute('data-has-3d', 'false');
+        container.innerHTML = '<div class="empty-state">3D conformer coordinates unavailable</div>';
+        return;
       }
 
       let cx = 0, cy = 0, cz = 0;
-      state3D.atoms.forEach(a => { cx += a.x; cy += a.y; cz += a.z; });
-      if (state3D.atoms.length > 0) {
-        cx /= state3D.atoms.length;
-        cy /= state3D.atoms.length;
-        cz /= state3D.atoms.length;
+      for (const a of state3D.atoms) { cx += a.x; cy += a.y; cz += a.z; }
+      state3D.cx = cx / state3D.atoms.length;
+      state3D.cy = cy / state3D.atoms.length;
+      state3D.cz = cz / state3D.atoms.length;
+
+      // Pre-center coordinates and cache invariant style attributes once per molecule load.
+      for (const a of state3D.atoms) {
+        a.dx = a.x - state3D.cx;
+        a.dy = a.y - state3D.cy;
+        a.dz = a.z - state3D.cz;
+        a.color = getElementColor(a.elem);
+        a.baseRadius = getAtomBaseRadius(a.elem);
+        a.escapedElem = escapeXml(a.elem);
       }
-      state3D.cx = cx;
-      state3D.cy = cy;
-      state3D.cz = cz;
 
       container.innerHTML = '';
       container.setAttribute('data-zoom', String(state3D.zoom));
@@ -2070,247 +2249,98 @@ $$$$
       svgEl.style.display = 'block';
       container.appendChild(svgEl);
 
-      // Data Visualization Palette for Elements
-      const elementColors = {
-        'C': '#0D9488',
-        'O': '#E11D48',
-        'N': '#4F46E5',
-        'H': '#787774',
-        'S': '#D97706',
-        'P': '#D97706',
-        'F': '#059669',
-        'Cl': '#059669',
-        'Br': '#D97706',
-        'I': '#4F46E5'
-      };
+      draw3DConformer = () => renderConformerSvg(svgEl);
 
-      draw3DConformer = function() {
-        const vw = 360;
-        const vh = 256;
-        const cw = vw / 2;
-        const ch = vh / 2;
-        const baseScale = (Math.min(vw, vh) / 6.8) * state3D.zoom;
-
-        const cosY = Math.cos(state3D.rotY);
-        const sinY = Math.sin(state3D.rotY);
-        const cosX = Math.cos(state3D.rotX);
-        const sinX = Math.sin(state3D.rotX);
-
-        const proj = state3D.atoms.map((a, idx) => {
-          const x = a.x - state3D.cx;
-          const y = a.y - state3D.cy;
-          const z = a.z - state3D.cz;
-          const x1 = x * cosY + z * sinY;
-          const z1 = -x * sinY + z * cosY;
-          const y2 = y * cosX - z1 * sinX;
-          const z2 = y * sinX + z1 * cosX;
-          return {
-            idx: idx,
-            px: cw + x1 * baseScale,
-            py: ch - y2 * baseScale,
-            pz: z2,
-            elem: a.elem
-          };
-        });
-
-        const parts = [];
-
-        // Optional translucent VDW surface hull in 'surface' mode
-        if (state3D.style === 'surface') {
-          proj.forEach(a => {
-            const col = elementColors[a.elem] || '#0D9488';
-            const surfR = (a.elem === 'H' ? 16 : 24) * state3D.zoom;
-            parts.push('<circle cx="' + a.px.toFixed(1) + '" cy="' + a.py.toFixed(1) + '" r="' + surfR.toFixed(1) + '" fill="' + col + '" fill-opacity="0.16"/>');
-          });
-        }
-
-        // Render bonds (unless pure CPK sphere mode)
-        if (state3D.style !== 'sphere') {
-          const strokeW = (state3D.style === 'stick' ? 3.8 : 2.4) * Math.sqrt(state3D.zoom);
-          state3D.bonds.forEach(b => {
-            const p1 = proj[b.a1];
-            const p2 = proj[b.a2];
-            if (!p1 || !p2) return;
-            const col = elementColors[p1.elem] || '#0D9488';
-            if (b.order === 2) {
-              const dx = p2.px - p1.px;
-              const dy = p2.py - p1.py;
-              const len = Math.hypot(dx, dy) || 1;
-              const ox = (-dy / len) * 2.2;
-              const oy = (dx / len) * 2.2;
-              parts.push('<line x1="' + (p1.px + ox).toFixed(1) + '" y1="' + (p1.py + oy).toFixed(1) + '" x2="' + (p2.px + ox).toFixed(1) + '" y2="' + (p2.py + oy).toFixed(1) + '" stroke="' + col + '" stroke-opacity="0.78" stroke-width="' + (strokeW * 0.72).toFixed(1) + '" stroke-linecap="round"/>');
-              parts.push('<line x1="' + (p1.px - ox).toFixed(1) + '" y1="' + (p1.py - oy).toFixed(1) + '" x2="' + (p2.px - ox).toFixed(1) + '" y2="' + (p2.py - oy).toFixed(1) + '" stroke="' + col + '" stroke-opacity="0.78" stroke-width="' + (strokeW * 0.72).toFixed(1) + '" stroke-linecap="round"/>');
-            } else {
-              parts.push('<line x1="' + p1.px.toFixed(1) + '" y1="' + p1.py.toFixed(1) + '" x2="' + p2.px.toFixed(1) + '" y2="' + p2.py.toFixed(1) + '" stroke="' + col + '" stroke-opacity="0.78" stroke-width="' + strokeW.toFixed(1) + '" stroke-linecap="round"/>');
-            }
-          });
-        }
-
-        // Depth-sort atoms back-to-front
-        const sortedAtoms = proj.slice().sort((a, b) => a.pz - b.pz);
-        sortedAtoms.forEach(a => {
-          let baseR = a.elem === 'H' ? 4.2 : (a.elem === 'C' ? 6.8 : 7.8);
-          if (state3D.style === 'stick') {
-            baseR *= 0.55;
-          } else if (state3D.style === 'sphere') {
-            baseR *= 1.85;
-          }
-          const r = Math.max(2.2, baseR * state3D.zoom);
-          const col = elementColors[a.elem] || '#0D9488';
-          parts.push('<circle cx="' + a.px.toFixed(1) + '" cy="' + a.py.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="' + col + '" stroke="var(--bg-surface)" stroke-width="1.3"/>');
-          if (a.elem !== 'C' && a.elem !== 'H' && state3D.style !== 'stick') {
-            parts.push('<text x="' + a.px.toFixed(1) + '" y="' + (a.py + 3.2).toFixed(1) + '" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" text-anchor="middle">' + a.elem + '</text>');
-          }
-        });
-
-        svgEl.innerHTML = parts.join('');
-      };
-
-      let isDragging3D = false;
-      let lastX = 0;
-      let lastY = 0;
-
+      isDragging3D = false;
       svgEl.addEventListener('mousedown', e => {
         isDragging3D = true;
-        lastX = e.clientX;
-        lastY = e.clientY;
+        last3DX = e.clientX;
+        last3DY = e.clientY;
       });
-
-      window.addEventListener('mouseup', () => {
-        isDragging3D = false;
-      });
-
-      window.addEventListener('mousemove', e => {
-        if (!isDragging3D) return;
-        const dx = e.clientX - lastX;
-        const dy = e.clientY - lastY;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        state3D.rotY += dx * 0.014;
-        state3D.rotX += dy * 0.014;
-        draw3DConformer();
-      });
-
       svgEl.addEventListener('wheel', e => {
         e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.15 : 0.87;
-        zoom3D(factor);
+        zoom3D(e.deltaY < 0 ? 1.15 : 0.87);
       }, { passive: false });
 
-      if (spinTimer3D) clearInterval(spinTimer3D);
-      spinTimer3D = setInterval(() => {
-        if (isSpinning3D && !isDragging3D) {
-          state3D.rotY += 0.035;
-          draw3DConformer();
-        }
-      }, 40);
+      if (!listeners3DBound) {
+        listeners3DBound = true;
+        window.addEventListener('mouseup', () => { isDragging3D = false; });
+        window.addEventListener('mousemove', e => {
+          if (!isDragging3D) return;
+          state3D.rotY += (e.clientX - last3DX) * 0.014;
+          state3D.rotX += (e.clientY - last3DY) * 0.014;
+          last3DX = e.clientX;
+          last3DY = e.clientY;
+          if (!drag3DFramePending) {
+            drag3DFramePending = true;
+            requestAnimationFrame(() => {
+              drag3DFramePending = false;
+              draw3DConformer();
+            });
+          }
+        });
+      }
 
       updateStyleButtonHighlight(state3D.style);
       draw3DConformer();
     }
 
     function updateStyleButtonHighlight(activeStyle) {
-      const styleBtns = document.querySelectorAll('[data-style-btn]');
-      styleBtns.forEach(btn => {
-        const isMatch = btn.getAttribute('data-style-btn') === activeStyle;
-        btn.classList.toggle('active', isMatch);
-        btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
-      });
-      ['stick', 'ballstick', 'sphere', 'surface'].forEach(st => {
-        const btnById = document.getElementById('style-btn-' + st);
-        if (btnById) {
-          const isMatch = st === activeStyle;
-          btnById.classList.toggle('active', isMatch);
-          btnById.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
-        }
-      });
+      syncToggleButtonGroup('[data-style-btn]', 'data-style-btn', activeStyle);
     }
 
     function setViewerStyle(styleType) {
-      state3D.style = styleType || 'ballstick';
+      state3D.style = styleType || DEFAULT_3D_STATE.style;
       const container = document.getElementById('mol-3d-viewer');
       if (container) container.setAttribute('data-style', state3D.style);
       updateStyleButtonHighlight(state3D.style);
       if (typeof draw3DConformer === 'function') {
         draw3DConformer();
       }
-      if (viewer3D) {
-        try {
-          const mol3D = window.$3Dmol || window['3Dmol'];
-          viewer3D.removeAllSurfaces();
-          if (styleType === 'stick') {
-            viewer3D.setStyle({}, { stick: { colorscheme: "cyanCarbon", radius: 0.18 } });
-          } else if (styleType === 'sphere') {
-            viewer3D.setStyle({}, { sphere: { scale: 0.35, colorscheme: "cyanCarbon" } });
-          } else if (styleType === 'ballstick') {
-            viewer3D.setStyle({}, { stick: { colorscheme: "cyanCarbon", radius: 0.14 }, sphere: { scale: 0.25, colorscheme: "cyanCarbon" } });
-          } else if (styleType === 'surface') {
-            viewer3D.setStyle({}, { stick: { colorscheme: "cyanCarbon", radius: 0.12 } });
-            if (mol3D && mol3D.SurfaceType) {
-              viewer3D.addSurface(mol3D.SurfaceType.VDW, { opacity: 0.65, color: '#0D9488' });
-            }
-          }
-          viewer3D.render();
-        } catch (e) {}
-      }
     }
 
     function zoom3D(factor) {
-      state3D.zoom = Math.min(3.5, Math.max(0.45, +(state3D.zoom * factor).toFixed(3)));
+      state3D.zoom = clampZoom(state3D.zoom, factor, 0.45, 3.5);
       const container = document.getElementById('mol-3d-viewer');
       if (container) container.setAttribute('data-zoom', String(state3D.zoom));
       if (typeof draw3DConformer === 'function') {
         draw3DConformer();
-      }
-      if (viewer3D && typeof viewer3D.zoom === 'function') {
-        try {
-          viewer3D.zoom(factor);
-          viewer3D.render();
-        } catch (e) {}
       }
     }
 
     function toggleSpin3D() {
       const btn = document.getElementById('spin-toggle-btn');
       isSpinning3D = !isSpinning3D;
+      if (isSpinning3D && spinTimer3D === null) {
+        spinTimer3D = setInterval(() => {
+          if (isSpinning3D && !isDragging3D && typeof draw3DConformer === 'function') {
+            state3D.rotY += 0.035;
+            draw3DConformer();
+          }
+        }, 40);
+      } else if (!isSpinning3D) {
+        stopSpin3D();
+      }
       if (btn) {
         btn.textContent = isSpinning3D ? 'Pause Spin' : 'Auto-Spin';
         btn.classList.toggle('active', isSpinning3D);
-      }
-      if (viewer3D && typeof viewer3D.spin === 'function') {
-        try {
-          viewer3D.spin(isSpinning3D ? 'y' : false, 1);
-        } catch (e) {}
       }
     }
 
     function reset3DView() {
       isSpinning3D = false;
-      state3D.zoom = 1.0;
-      state3D.rotX = 0.35;
-      state3D.rotY = 0.45;
-      state3D.style = 'ballstick';
+      stopSpin3D();
+      state3D.zoom = DEFAULT_3D_STATE.zoom;
+      state3D.rotX = DEFAULT_3D_STATE.rotX;
+      state3D.rotY = DEFAULT_3D_STATE.rotY;
       const btn = document.getElementById('spin-toggle-btn');
       if (btn) {
         btn.textContent = 'Auto-Spin';
         btn.classList.remove('active');
       }
       const container = document.getElementById('mol-3d-viewer');
-      if (container) {
-        container.setAttribute('data-zoom', '1');
-        container.setAttribute('data-style', 'ballstick');
-      }
-      updateStyleButtonHighlight('ballstick');
-      if (typeof draw3DConformer === 'function') {
-        draw3DConformer();
-      }
-      if (viewer3D) {
-        try {
-          viewer3D.spin(false);
-          viewer3D.zoomTo();
-          viewer3D.render();
-        } catch (e) {}
-      }
+      if (container) container.setAttribute('data-zoom', '1');
+      setViewerStyle(DEFAULT_3D_STATE.style);
     }
 
     // =========================================================================
@@ -2319,29 +2349,38 @@ $$$$
     let highlightFGActive = true;
     function toggleFunctionalGroupHighlights() {
       const btn = document.getElementById('toggle-fg-btn');
-      const circles = document.querySelectorAll('#chem-svg-container circle');
-      const fills = document.querySelectorAll('#chem-svg-container .chem-ring-fill');
+      const targets = document.querySelectorAll('#chem-svg-container circle, #chem-svg-container .chem-ring-fill');
       highlightFGActive = !highlightFGActive;
       if (btn) {
         btn.textContent = highlightFGActive ? 'Hide Highlights' : 'Show Highlights';
       }
-      circles.forEach(c => {
-        c.style.opacity = highlightFGActive ? '1' : '0';
-        c.style.transition = 'opacity 0.2s ease';
+      const targetOpacity = highlightFGActive ? '1' : '0';
+      targets.forEach(el => {
+        el.style.opacity = targetOpacity;
+        el.style.transition = 'opacity 0.2s ease';
       });
-      fills.forEach(f => {
-        f.style.opacity = highlightFGActive ? '1' : '0';
-        f.style.transition = 'opacity 0.2s ease';
-      });
+    }
+
+    let activityRowCache = null;
+
+    function getActivityFilterRows() {
+      if (activityRowCache) return activityRowCache;
+      const rows = Array.from(
+        document.querySelectorAll('#activity-table tbody tr'),
+        el => ({ el, text: (el.textContent || '').toLowerCase() })
+      );
+      if (rows.length > 0) activityRowCache = rows;
+      return rows;
     }
 
     function filterActivityTable() {
       const query = (document.getElementById('activity-table-search')?.value || '').toLowerCase();
-      const rows = document.querySelectorAll('#activity-table tbody tr');
-      rows.forEach(r => {
-        const text = r.textContent.toLowerCase();
-        r.style.display = text.includes(query) ? '' : 'none';
-      });
+      for (const row of getActivityFilterRows()) {
+        const nextDisplay = row.text.includes(query) ? '' : 'none';
+        if (row.el.style.display !== nextDisplay) {
+          row.el.style.display = nextDisplay;
+        }
+      }
     }
 
     function resetActivityFilter() {
@@ -2350,6 +2389,27 @@ $$$$
         input.value = '';
       }
       filterActivityTable();
+    }
+
+    let analogFilterCache = null;
+
+    function getAnalogFilterItems() {
+      if (analogFilterCache) return analogFilterCache;
+      const parseItem = el => ({
+        el,
+        sim: parseFloat(el.getAttribute('data-similarity') || 0),
+        mwt: parseFloat(el.getAttribute('data-mwt') || 0)
+      });
+      const cards = Array.from(document.querySelectorAll('.analog-card'), parseItem);
+      const heatRows = Array.from(document.querySelectorAll('.analog-heatmap-row'), parseItem);
+      if (cards.length > 0 || heatRows.length > 0) {
+        analogFilterCache = { cards, heatRows };
+      }
+      return { cards, heatRows };
+    }
+
+    function matchesAnalogFilter(item, simMin, mwtMax) {
+      return (item.sim >= simMin) && (item.mwt <= mwtMax);
     }
 
     function updateAnalogFilters() {
@@ -2362,23 +2422,19 @@ $$$$
       const mwtValEl = document.getElementById('mwt-filter-val');
       if (mwtValEl) mwtValEl.textContent = mwtMax + ' Da';
 
-      const cards = document.querySelectorAll('.analog-card');
+      const { cards, heatRows } = getAnalogFilterItems();
       let visible = 0;
-      cards.forEach(c => {
-        const cSim = parseFloat(c.getAttribute('data-similarity') || 0);
-        const cMwt = parseFloat(c.getAttribute('data-mwt') || 0);
-        const match = (cSim >= simMin) && (cMwt <= mwtMax);
-        c.style.display = match ? '' : 'none';
+      for (const item of cards) {
+        const match = matchesAnalogFilter(item, simMin, mwtMax);
+        const nextDisplay = match ? '' : 'none';
+        if (item.el.style.display !== nextDisplay) item.el.style.display = nextDisplay;
         if (match) visible++;
-      });
+      }
 
-      const heatRows = document.querySelectorAll('.analog-heatmap-row');
-      heatRows.forEach(r => {
-        const rSim = parseFloat(r.getAttribute('data-similarity') || 0);
-        const rMwt = parseFloat(r.getAttribute('data-mwt') || 0);
-        const match = (rSim >= simMin) && (rMwt <= mwtMax);
-        r.style.display = match ? '' : 'none';
-      });
+      for (const item of heatRows) {
+        const nextDisplay = matchesAnalogFilter(item, simMin, mwtMax) ? '' : 'none';
+        if (item.el.style.display !== nextDisplay) item.el.style.display = nextDisplay;
+      }
 
       const counter = document.getElementById('visible-analog-count');
       if (counter) counter.textContent = visible;
@@ -2387,14 +2443,16 @@ $$$$
     function resetAnalogFilters() {
       const simInput = document.getElementById('similarity-filter');
       const mwtInput = document.getElementById('mwt-filter');
-      if (simInput) simInput.value = 70;
-      if (mwtInput) mwtInput.value = 800;
+      if (simInput) simInput.value = simInput.getAttribute('min') || '0';
+      if (mwtInput) mwtInput.value = mwtInput.getAttribute('max') || '800';
       updateAnalogFilters();
     }
 
     // =========================================================================
-    // 5. Interactive Relationship Node Map Engine (Zoom, Pan, Drag, Force Sim)
+    // 5. Interactive Relationship Node Map Engine (Zoom, Drag, Force Sim)
     // =========================================================================
+    let renderPhysicsNetwork = null;
+    let stepPhysicsLoop = null;
     let physicsRunning = true;
     let physicsAnimId = null;
     let nodes = [];
@@ -2402,44 +2460,56 @@ $$$$
     let draggedNode = null;
     let mousePos = { x: 0, y: 0 };
     let networkZoom = 1.0;
-    let networkPan = { x: 0, y: 0 };
     let networkWidth = 680;
     let networkHeight = 310;
+    let settledFrames = 0;
+    let networkViewportEl = null;
+    let networkViewportRect = null;
+    let physicsWindowListenersBound = false;
 
-    function initPhysicsNetwork() {
-      const viewport = document.getElementById('physics-viewport');
-      if (!viewport) return;
-
-      function measureViewport() {
-        const rect = viewport.getBoundingClientRect();
-        networkWidth = (rect && rect.width > 100) ? rect.width : 680;
-        networkHeight = (rect && rect.height > 100) ? rect.height : 310;
-        viewport.setAttribute('viewBox', '0 0 ' + networkWidth + ' ' + networkHeight);
+    function ensurePhysicsRunning() {
+      settledFrames = 0;
+      if (physicsRunning && !physicsAnimId && typeof stepPhysicsLoop === 'function') {
+        physicsAnimId = requestAnimationFrame(stepPhysicsLoop);
       }
-      measureViewport();
-      viewport.setAttribute('data-zoom', String(networkZoom));
-      window.addEventListener('resize', measureViewport);
+    }
 
-      let rawData = {};
-      try {
-        rawData = JSON.parse(document.getElementById('dashboard-data')?.textContent || '{}');
-      } catch (e) {}
+    function findNodeAt(x, y) {
+      for (const n of nodes) {
+        const dx = n.x - x;
+        const dy = n.y - y;
+        const hitR = n.radius + 6;
+        if (dx * dx + dy * dy <= hitR * hitR) {
+          return n;
+        }
+      }
+      return null;
+    }
 
+    function getAnalogStyle(sim) {
+      // Thresholds mirror _similarity_tier_color() in scripts/visualize_similarity.py.
+      if (sim >= 90) return { color: '#059669', edgeRgba: 'rgba(5, 150, 105, 0.48)' };
+      if (sim >= 85) return { color: '#0D9488', edgeRgba: 'rgba(13, 148, 136, 0.48)' };
+      return { color: '#D97706', edgeRgba: 'rgba(217, 119, 6, 0.45)' };
+    }
+
+    function buildNetworkGraph(rawData, cx, cy) {
       const mol = rawData.molecule || {};
-      const centerId = mol.molecule_chembl_id || 'CHEMBL25';
-      const centerName = mol.pref_name || 'Target Compound';
+      const analogs = Array.isArray(rawData.similarities) ? rawData.similarities : [];
+      const centerId = mol.molecule_chembl_id || (analogs.length > 0 ? analogs[0].molecule_chembl_id : '');
+      const centerName = mol.pref_name || (analogs.length > 0 ? (analogs[0].pref_name || centerId) : 'Query Compound');
 
-      nodes = [];
-      links = [];
+      if (!centerId && analogs.length === 0) {
+        return { nodes: [], links: [] };
+      }
 
-      const cx = networkWidth / 2;
-      const cy = networkHeight / 2;
-
-      // Query Center Node: Vivid Indigo (#4F46E5)
-      nodes.push({
+      const centerNode = {
         id: centerId,
+        escapedId: escapeXml(centerId),
         name: centerName,
         isCenter: true,
+        fw: '600',
+        fs: '11',
         x: cx,
         y: cy,
         vx: 0,
@@ -2447,39 +2517,25 @@ $$$$
         radius: 18,
         color: '#4F46E5',
         edgeRgba: 'rgba(79, 70, 229, 0.45)',
-        details: centerId + ' (' + centerName + ') - Query Compound'
-      });
+        details: `${centerId} (${centerName}) - Query Compound`
+      };
+      const graphNodes = [centerNode];
+      const graphLinks = [];
 
-      const analogs = rawData.similarities || [];
-      const defaultAnalogs = [
-        { molecule_chembl_id: 'CHEMBL26', pref_name: 'SALICYLIC ACID', similarity: 91.2, full_mwt: 138.12 },
-        { molecule_chembl_id: 'CHEMBL112', pref_name: 'DIFLUNISAL', similarity: 86.4, full_mwt: 250.2 },
-        { molecule_chembl_id: 'CHEMBL1235', pref_name: 'SALSALATE', similarity: 84.7, full_mwt: 258.23 },
-        { molecule_chembl_id: 'CHEMBL501', pref_name: 'BENORYLATE', similarity: 81.3, full_mwt: 313.31 }
-      ];
-      const sourceList = analogs.filter(a => a.molecule_chembl_id !== centerId);
-      const finalAnalogs = sourceList.length > 0 ? sourceList : defaultAnalogs;
-
+      const finalAnalogs = analogs.filter(a => a && a.molecule_chembl_id && a.molecule_chembl_id !== centerId);
       finalAnalogs.forEach((an, i) => {
         const sim = parseFloat(an.similarity || 85.0);
         const angle = (i / finalAnalogs.length) * 2 * Math.PI;
         const dist = 82 + (100 - sim) * 2.8;
-
-        // Palette: Functional Emerald (#059669), Vibrant Teal (#0D9488), Energetic Amber (#D97706)
-        let color = '#D97706';
-        let edgeRgba = 'rgba(217, 119, 6, 0.45)';
-        if (sim >= 90) {
-          color = '#059669';
-          edgeRgba = 'rgba(5, 150, 105, 0.48)';
-        } else if (sim >= 85) {
-          color = '#0D9488';
-          edgeRgba = 'rgba(13, 148, 136, 0.48)';
-        }
-
+        const { color, edgeRgba } = getAnalogStyle(sim);
+        const displayName = an.pref_name || an.molecule_chembl_id;
         const nodeObj = {
           id: an.molecule_chembl_id,
-          name: an.pref_name || an.molecule_chembl_id,
+          escapedId: escapeXml(an.molecule_chembl_id),
+          name: displayName,
           isCenter: false,
+          fw: '500',
+          fs: '10',
           x: cx + dist * Math.cos(angle),
           y: cy + dist * Math.sin(angle),
           initAngle: angle,
@@ -2488,184 +2544,232 @@ $$$$
           vy: (Math.random() - 0.5) * 1.2,
           radius: 13,
           similarity: sim,
-          color: color,
-          edgeRgba: edgeRgba,
-          details: (an.pref_name || an.molecule_chembl_id) + ' (' + an.molecule_chembl_id + ') - ' + sim.toFixed(1) + '% Tanimoto similarity'
+          color,
+          edgeRgba,
+          details: `${displayName} (${an.molecule_chembl_id}) - ${sim.toFixed(1)}% Tanimoto similarity`
         };
-        nodes.push(nodeObj);
-        links.push({
-          source: nodes[0],
+        graphNodes.push(nodeObj);
+        graphLinks.push({
+          source: centerNode,
           target: nodeObj,
           targetDist: dist,
-          strength: 0.04 * (sim / 100)
+          strength: 0.04 * (sim / 100),
+          strokeWidth: Math.max(1.5, (sim || 75) / 34).toFixed(1)
         });
       });
 
-      function clientToGraphCoords(clientX, clientY) {
-        const rect = viewport.getBoundingClientRect();
-        const rawX = clientX - rect.left;
-        const rawY = clientY - rect.top;
-        const cx = networkWidth / 2;
-        const cy = networkHeight / 2;
-        return {
-          x: (rawX - cx - networkPan.x) / networkZoom + cx,
-          y: (rawY - cy - networkPan.y) / networkZoom + cy,
-          rawX: rawX,
-          rawY: rawY
-        };
+      return { nodes: graphNodes, links: graphLinks };
+    }
+
+    function applyRepulsionForces() {
+      for (let i = 0; i < nodes.length; i++) {
+        const n1 = nodes[i];
+        for (let j = i + 1; j < nodes.length; j++) {
+          const n2 = nodes[j];
+          const dx = n2.x - n1.x;
+          const dy = n2.y - n1.y;
+          const minDist = n1.radius + n2.radius + 42;
+          const distSq = dx * dx + dy * dy;
+          if (distSq >= minDist * minDist) continue;
+          const dist = Math.sqrt(distSq) || 1;
+          const force = ((minDist - dist) / dist) * 0.45;
+          n1.vx -= dx * force;
+          n1.vy -= dy * force;
+          n2.vx += dx * force;
+          n2.vy += dy * force;
+        }
       }
+    }
 
-      viewport.addEventListener('wheel', (e) => {
-        e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.15 : 0.87;
-        zoomNetwork(factor);
-      }, { passive: false });
+    function applySpringForces() {
+      for (const l of links) {
+        const dx = l.target.x - l.source.x;
+        const dy = l.target.y - l.source.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const force = (dist - l.targetDist) * l.strength;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
 
-      viewport.addEventListener('mousedown', (e) => {
-        const pt = clientToGraphCoords(e.clientX, e.clientY);
-        mousePos.x = pt.x;
-        mousePos.y = pt.y;
-
-        for (let n of nodes) {
-          const dx = n.x - mousePos.x;
-          const dy = n.y - mousePos.y;
-          if (Math.hypot(dx, dy) <= n.radius + 6) {
-            draggedNode = n;
-            break;
-          }
+        if (!l.source.isCenter || draggedNode !== l.source) {
+          l.source.vx += fx * 0.35;
+          l.source.vy += fy * 0.35;
         }
-      });
+        if (draggedNode !== l.target) {
+          l.target.vx -= fx;
+          l.target.vy -= fy;
+        }
+      }
+    }
 
-      viewport.addEventListener('mousemove', (e) => {
-        const pt = clientToGraphCoords(e.clientX, e.clientY);
-        mousePos.x = pt.x;
-        mousePos.y = pt.y;
-
-        const tooltip = document.getElementById('physics-tooltip');
-        let hovered = null;
-        for (let n of nodes) {
-          const dx = n.x - mousePos.x;
-          const dy = n.y - mousePos.y;
-          if (Math.hypot(dx, dy) <= n.radius + 6) {
-            hovered = n;
-            break;
-          }
+    function integrateNodePositions(halfW, halfH) {
+      let maxSpeedSq = 0;
+      for (const n of nodes) {
+        if (n === draggedNode) {
+          n.x = mousePos.x;
+          n.y = mousePos.y;
+          n.vx = 0;
+          n.vy = 0;
+          continue;
         }
 
-        if (hovered && tooltip) {
-          tooltip.style.left = Math.min(networkWidth - 220, Math.max(8, pt.rawX + 12)) + 'px';
-          tooltip.style.top = Math.max(8, pt.rawY - 28) + 'px';
-          tooltip.textContent = hovered.details;
-          tooltip.classList.remove('hidden');
-        } else if (tooltip) {
-          tooltip.classList.add('hidden');
-        }
-      });
+        n.vx = (n.vx + (halfW - n.x) * 0.0025) * 0.87;
+        n.vy = (n.vy + (halfH - n.y) * 0.0025) * 0.87;
+        n.x += n.vx;
+        n.y += n.vy;
 
-      window.addEventListener('mouseup', () => {
-        draggedNode = null;
-      });
+        const pad = n.radius + 18;
+        if (n.x < pad) { n.x = pad; n.vx *= -0.5; }
+        if (n.x > networkWidth - pad) { n.x = networkWidth - pad; n.vx *= -0.5; }
+        if (n.y < pad) { n.y = pad; n.vy *= -0.5; }
+        if (n.y > networkHeight - pad) { n.y = networkHeight - pad; n.vy *= -0.5; }
 
-      renderPhysicsNetwork = function() {
-        const cx = networkWidth / 2;
-        const cy = networkHeight / 2;
-        const transformAttr = 'translate(' + (cx + networkPan.x).toFixed(1) + ',' + (cy + networkPan.y).toFixed(1) + ') scale(' + networkZoom.toFixed(3) + ') translate(' + (-cx).toFixed(1) + ',' + (-cy).toFixed(1) + ')';
-        const parts = ['<g id="physics-graph-group" transform="' + transformAttr + '">'];
-        for (let l of links) {
-          const sw = Math.max(1.5, (l.target.similarity || 75) / 34).toFixed(1);
-          parts.push('<line x1="' + l.source.x.toFixed(1) + '" y1="' + l.source.y.toFixed(1) + '" x2="' + l.target.x.toFixed(1) + '" y2="' + l.target.y.toFixed(1) + '" stroke="' + l.target.edgeRgba + '" stroke-width="' + sw + '"/>');
-        }
-        for (let n of nodes) {
-          const fw = n.isCenter ? '600' : '500';
-          const fs = n.isCenter ? '11' : '10';
-          parts.push('<circle cx="' + n.x.toFixed(1) + '" cy="' + n.y.toFixed(1) + '" r="' + n.radius + '" fill="' + n.color + '" stroke="var(--bg-surface)" stroke-width="2"/>');
-          parts.push('<text x="' + n.x.toFixed(1) + '" y="' + (n.y + n.radius + 13).toFixed(1) + '" fill="var(--text-primary)" font-family="IBM Plex Mono, monospace" font-size="' + fs + '" font-weight="' + fw + '" text-anchor="middle">' + n.id + '</text>');
-        }
-        parts.push('</g>');
-        viewport.innerHTML = parts.join('');
+        const speedSq = n.vx * n.vx + n.vy * n.vy;
+        if (speedSq > maxSpeedSq) maxSpeedSq = speedSq;
+      }
+      return maxSpeedSq;
+    }
+
+    function refreshNetworkViewportRect() {
+      if (networkViewportEl) {
+        networkViewportRect = networkViewportEl.getBoundingClientRect();
+      }
+    }
+
+    function measureNetworkViewport() {
+      if (!networkViewportEl) return;
+      refreshNetworkViewportRect();
+      networkWidth = (networkViewportRect && networkViewportRect.width > 100) ? networkViewportRect.width : 680;
+      networkHeight = (networkViewportRect && networkViewportRect.height > 100) ? networkViewportRect.height : 310;
+      networkViewportEl.setAttribute('viewBox', `0 0 ${networkWidth} ${networkHeight}`);
+    }
+
+    function clientToGraphCoords(clientX, clientY) {
+      if (!networkViewportRect) refreshNetworkViewportRect();
+      const rawX = clientX - networkViewportRect.left;
+      const rawY = clientY - networkViewportRect.top;
+      const halfW = networkWidth / 2;
+      const halfH = networkHeight / 2;
+      return {
+        x: (rawX - halfW) / networkZoom + halfW,
+        y: (rawY - halfH) / networkZoom + halfH,
+        rawX,
+        rawY
       };
+    }
 
-      function stepPhysics() {
-        if (!physicsRunning) {
-          renderPhysicsNetwork();
-          physicsAnimId = requestAnimationFrame(stepPhysics);
-          return;
-        }
-
-        const cx = networkWidth / 2;
-        const cy = networkHeight / 2;
-
-        for (let i = 0; i < nodes.length; i++) {
-          for (let j = i + 1; j < nodes.length; j++) {
-            const n1 = nodes[i];
-            const n2 = nodes[j];
-            const dx = n2.x - n1.x;
-            const dy = n2.y - n1.y;
-            const dist = Math.hypot(dx, dy) || 1;
-            const minDist = n1.radius + n2.radius + 42;
-            if (dist < minDist) {
-              const force = (minDist - dist) / dist * 0.45;
-              n1.vx -= dx * force;
-              n1.vy -= dy * force;
-              n2.vx += dx * force;
-              n2.vy += dy * force;
-            }
-          }
-        }
-
-        for (let l of links) {
-          const dx = l.target.x - l.source.x;
-          const dy = l.target.y - l.source.y;
-          const dist = Math.hypot(dx, dy) || 1;
-          const displacement = dist - l.targetDist;
-          const force = displacement * l.strength;
-          const fx = (dx / dist) * force;
-          const fy = (dy / dist) * force;
-
-          if (!l.source.isCenter || draggedNode !== l.source) {
-            l.source.vx += fx * 0.35;
-            l.source.vy += fy * 0.35;
-          }
-          if (draggedNode !== l.target) {
-            l.target.vx -= fx;
-            l.target.vy -= fy;
-          }
-        }
-
-        for (let n of nodes) {
-          if (n === draggedNode) {
-            n.x = mousePos.x;
-            n.y = mousePos.y;
-            n.vx = 0;
-            n.vy = 0;
-            continue;
-          }
-
-          n.vx += (cx - n.x) * 0.0025;
-          n.vy += (cy - n.y) * 0.0025;
-          n.vx *= 0.87;
-          n.vy *= 0.87;
-          n.x += n.vx;
-          n.y += n.vy;
-
-          const pad = n.radius + 18;
-          if (n.x < pad) { n.x = pad; n.vx *= -0.5; }
-          if (n.x > networkWidth - pad) { n.x = networkWidth - pad; n.vx *= -0.5; }
-          if (n.y < pad) { n.y = pad; n.vy *= -0.5; }
-          if (n.y > networkHeight - pad) { n.y = networkHeight - pad; n.vy *= -0.5; }
-        }
-
-        renderPhysicsNetwork();
-        physicsAnimId = requestAnimationFrame(stepPhysics);
+    function renderNetworkSvg(viewport) {
+      const halfW = networkWidth / 2;
+      const halfH = networkHeight / 2;
+      const transformAttr = `translate(${halfW.toFixed(1)},${halfH.toFixed(1)}) scale(${networkZoom.toFixed(3)}) translate(${(-halfW).toFixed(1)},${(-halfH).toFixed(1)})`;
+      const parts = [`<g id="physics-graph-group" transform="${transformAttr}">`];
+      for (const l of links) {
+        parts.push(`<line x1="${l.source.x.toFixed(1)}" y1="${l.source.y.toFixed(1)}" x2="${l.target.x.toFixed(1)}" y2="${l.target.y.toFixed(1)}" stroke="${l.target.edgeRgba}" stroke-width="${l.strokeWidth}"/>`);
       }
+      for (const n of nodes) {
+        parts.push(`<circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="${n.radius}" fill="${n.color}" stroke="var(--bg-surface)" stroke-width="2"/>`);
+        parts.push(`<text x="${n.x.toFixed(1)}" y="${(n.y + n.radius + 13).toFixed(1)}" fill="var(--text-primary)" font-family="IBM Plex Mono, monospace" font-size="${n.fs}" font-weight="${n.fw}" text-anchor="middle">${n.escapedId}</text>`);
+      }
+      parts.push('</g>');
+      viewport.innerHTML = parts.join('');
+    }
+
+    function stepPhysics() {
+      if (!physicsRunning) {
+        physicsAnimId = null;
+        return;
+      }
+
+      applyRepulsionForces();
+      applySpringForces();
+      const maxSpeedSq = integrateNodePositions(networkWidth / 2, networkHeight / 2);
 
       renderPhysicsNetwork();
-      if (physicsAnimId) cancelAnimationFrame(physicsAnimId);
+
+      // Auto-sleep once settled to avoid idle 60 FPS CPU/battery burn; wakes on user interaction.
+      if (!draggedNode && maxSpeedSq < 0.0025) {
+        settledFrames++;
+        if (settledFrames >= 20) {
+          physicsAnimId = null;
+          return;
+        }
+      } else {
+        settledFrames = 0;
+      }
       physicsAnimId = requestAnimationFrame(stepPhysics);
     }
 
+    function initPhysicsNetwork() {
+      const viewport = document.getElementById('physics-viewport');
+      if (!viewport) return;
+
+      networkViewportEl = viewport;
+      const tooltip = document.getElementById('physics-tooltip');
+      measureNetworkViewport();
+      viewport.setAttribute('data-zoom', String(networkZoom));
+
+      if (!physicsWindowListenersBound) {
+        physicsWindowListenersBound = true;
+        window.addEventListener('resize', measureNetworkViewport);
+        // Invalidate cached rect lazily on scroll instead of forcing layout every scroll tick.
+        window.addEventListener('scroll', () => { networkViewportRect = null; }, { passive: true });
+        window.addEventListener('mouseup', () => { draggedNode = null; });
+      }
+
+      let rawData = {};
+      try {
+        rawData = JSON.parse(document.getElementById('dashboard-data')?.textContent || '{}');
+      } catch (e) {}
+
+      const graph = buildNetworkGraph(rawData, networkWidth / 2, networkHeight / 2);
+      nodes = graph.nodes;
+      links = graph.links;
+
+      if (nodes.length === 0) {
+        viewport.innerHTML = `<text x="${networkWidth / 2}" y="${networkHeight / 2}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary)">No structural similarity network available</text>`;
+        return;
+      }
+
+      if (!viewport.__physicsBound) {
+        viewport.__physicsBound = true;
+        viewport.addEventListener('mouseenter', refreshNetworkViewportRect);
+        viewport.addEventListener('wheel', e => {
+          e.preventDefault();
+          zoomNetwork(e.deltaY < 0 ? 1.15 : 0.87);
+        }, { passive: false });
+        viewport.addEventListener('mousedown', e => {
+          refreshNetworkViewportRect();
+          const pt = clientToGraphCoords(e.clientX, e.clientY);
+          mousePos.x = pt.x;
+          mousePos.y = pt.y;
+          draggedNode = findNodeAt(mousePos.x, mousePos.y);
+          if (draggedNode) ensurePhysicsRunning();
+        });
+        viewport.addEventListener('mousemove', e => {
+          const pt = clientToGraphCoords(e.clientX, e.clientY);
+          mousePos.x = pt.x;
+          mousePos.y = pt.y;
+          const hovered = findNodeAt(mousePos.x, mousePos.y);
+          if (hovered && tooltip) {
+            tooltip.style.left = Math.min(networkWidth - 220, Math.max(8, pt.rawX + 12)) + 'px';
+            tooltip.style.top = Math.max(8, pt.rawY - 28) + 'px';
+            tooltip.textContent = hovered.details;
+            tooltip.classList.remove('hidden');
+          } else if (tooltip) {
+            tooltip.classList.add('hidden');
+          }
+        });
+      }
+
+      renderPhysicsNetwork = () => renderNetworkSvg(viewport);
+      stepPhysicsLoop = stepPhysics;
+      settledFrames = 0;
+      renderPhysicsNetwork();
+      if (physicsAnimId) cancelAnimationFrame(physicsAnimId);
+      physicsAnimId = physicsRunning ? requestAnimationFrame(stepPhysics) : null;
+    }
+
     function zoomNetwork(factor) {
-      networkZoom = Math.min(3.5, Math.max(0.45, +(networkZoom * factor).toFixed(3)));
+      networkZoom = clampZoom(networkZoom, factor, 0.45, 3.5);
       const viewport = document.getElementById('physics-viewport');
       if (viewport) viewport.setAttribute('data-zoom', String(networkZoom));
       if (typeof renderPhysicsNetwork === 'function') {
@@ -2680,13 +2784,20 @@ $$$$
         btn.textContent = physicsRunning ? 'Pause' : 'Resume';
         btn.classList.toggle('active', !physicsRunning);
       }
+      if (physicsRunning) {
+        ensurePhysicsRunning();
+      } else if (physicsAnimId) {
+        cancelAnimationFrame(physicsAnimId);
+        physicsAnimId = null;
+      }
     }
 
     function perturbPhysicsGraph() {
-      for (let n of nodes) {
+      for (const n of nodes) {
         n.vx += (Math.random() - 0.5) * 14;
         n.vy += (Math.random() - 0.5) * 14;
       }
+      ensurePhysicsRunning();
       if (typeof renderPhysicsNetwork === 'function') {
         renderPhysicsNetwork();
       }
@@ -2694,7 +2805,6 @@ $$$$
 
     function resetPhysicsPositions() {
       networkZoom = 1.0;
-      networkPan = { x: 0, y: 0 };
       const viewport = document.getElementById('physics-viewport');
       if (viewport) viewport.setAttribute('data-zoom', '1');
       const cx = networkWidth / 2;
@@ -2703,17 +2813,16 @@ $$$$
         if (idx === 0 || n.isCenter) {
           n.x = cx;
           n.y = cy;
-          n.vx = 0;
-          n.vy = 0;
         } else {
-          const angle = n.initAngle || ((idx / Math.max(1, nodes.length - 1)) * 2 * Math.PI);
-          const dist = n.initDist || 110;
+          const angle = n.initAngle ?? ((idx / Math.max(1, nodes.length - 1)) * 2 * Math.PI);
+          const dist = n.initDist ?? 110;
           n.x = cx + dist * Math.cos(angle);
           n.y = cy + dist * Math.sin(angle);
-          n.vx = 0;
-          n.vy = 0;
         }
+        n.vx = 0;
+        n.vy = 0;
       });
+      ensurePhysicsRunning();
       if (typeof renderPhysicsNetwork === 'function') {
         renderPhysicsNetwork();
       }

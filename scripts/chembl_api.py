@@ -26,7 +26,6 @@ import argparse
 import contextlib
 import gzip
 import json
-import math
 import os
 import random
 import sys
@@ -37,12 +36,16 @@ import urllib.parse
 import urllib.request
 
 from _common import (
+    CHEMBL_RELEASE,
+    RateLimiter,
+    UNIT_CONVERSION_TO_NM,
     configure_stdio,
     get_project_root,
     int_range,
     non_empty_str,
-    parse_finite_float,
+    normalize_value_to_nm,
     to_relative_path,
+    write_json_file,
 )
 
 BASE_URL = "https://www.ebi.ac.uk/chembl/api/data"
@@ -50,6 +53,19 @@ _LICENSE_NOTICE = (
     "Data extracted from the EMBL-EBI ChEMBL Database (CC BY-SA 3.0 / 4.0)."
     " Review the licensing terms at https://www.ebi.ac.uk/chembl/"
 )
+_FILE_LICENSE_NOTICE = (
+    "Data from the ChEMBL Database. Please review the licensing terms at"
+    " https://www.ebi.ac.uk/chembl/"
+)
+_REQUEST_HEADERS = {
+    "User-Agent": "chembl-database-visualize/1.0.0 (Automated Scientific Agent)",
+    "Accept": "*/*",
+    "Accept-Encoding": "gzip",
+}
+_RETRYABLE_STATUS_CODES = frozenset((429, 503))
+_MAX_RETRIES = 3
+_BASE_BACKOFF_S = 1.0
+_REQUEST_TIMEOUT_S = 30
 
 SEARCHABLE_ENDPOINTS = frozenset([
     "activity",
@@ -94,93 +110,65 @@ ENDPOINT_MAP = {
     "xref_source": "xref_source",
 }
 
-UNIT_CONVERSION_TO_NM = {
-    "nM": 1.0,
-    "uM": 1e3,
-    "\u00b5M": 1e3,  # micro sign
-    "\u03bcM": 1e3,  # Greek small letter mu
-    "mM": 1e6,
-    "M": 1e9,
-    "pM": 1e-3,
-    "fM": 1e-6,
-}
-
-
 class StandardHttpClient:
   """Built-in polite HTTP client using standard library urllib."""
 
   def __init__(self, base_url: str, qps: float = 5.0):
     self.base_url = base_url.rstrip("/")
     self.min_interval = 1.0 / qps if qps > 0 else 0.0
-    self.last_request_time: float | None = None
+    self._limiter = RateLimiter(self.min_interval)
 
-  def _rate_limit(self) -> None:
-    now = time.monotonic()
-    if self.last_request_time is not None:
-      elapsed = now - self.last_request_time
-      if elapsed < self.min_interval:
-        time.sleep(self.min_interval - elapsed)
-    self.last_request_time = time.monotonic()
+  def _send_request(self, url: str) -> bytes:
+    req = urllib.request.Request(url, headers=_REQUEST_HEADERS)
+    with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S) as resp:
+      data = resp.read()
+      if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+        return gzip.decompress(data)
+      return data
 
   def fetch_json(self, url: str) -> dict[str, Any]:
-    content = self.fetch_bytes(url)
-    return json.loads(content.decode("utf-8"))
+    return json.loads(self.fetch_bytes(url).decode("utf-8"))
 
   def fetch_bytes(self, url: str) -> bytes:
-    max_retries = 3
-    base_backoff = 1.0
-    for attempt in range(max_retries + 1):
-      self._rate_limit()
-      req = urllib.request.Request(
-          url,
-          headers={
-              "User-Agent": (
-                  "chembl-database-visualize/1.0.0 (Automated Scientific Agent)"
-              ),
-              "Accept": "*/*",
-              "Accept-Encoding": "gzip",
-          },
-      )
+    for attempt in range(_MAX_RETRIES + 1):
+      self._limiter.wait()
       try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-          data = resp.read()
-          if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
-            data = gzip.decompress(data)
-          return data
+        return self._send_request(url)
       except urllib.error.HTTPError as e:
         with contextlib.closing(e):
-          if e.code in (429, 503) and attempt < max_retries:
-            sleep_time = base_backoff * (2**attempt) + random.uniform(0.1, 0.5)
-            time.sleep(sleep_time)
+          if e.code in _RETRYABLE_STATUS_CODES and attempt < _MAX_RETRIES:
+            time.sleep(_BASE_BACKOFF_S * (2**attempt) + random.uniform(0.1, 0.5))
             continue
           body = e.read(1024) if hasattr(e, "read") else b""
           raise RuntimeError(
               f"HTTP error {e.code}: {e.reason} ({body.decode('utf-8', errors='replace')[:200]})"
           ) from e
       except (urllib.error.URLError, TimeoutError, OSError) as e:
-        if attempt < max_retries:
-          time.sleep(base_backoff * (2**attempt))
+        if attempt < _MAX_RETRIES:
+          time.sleep(_BASE_BACKOFF_S * (2**attempt))
           continue
         raise RuntimeError(f"Network error: {e}") from e
     raise RuntimeError(f"Max retries exceeded for {url}")
 
 
-# Prefer internal polite_http when installed; fall back to stdlib urllib for standalone runs.
-try:
-  from polite_http import http_client
-  _CLIENT = http_client.HttpClient(BASE_URL, qps=5.0)
-except Exception:
-  _CLIENT = StandardHttpClient(BASE_URL, qps=5.0)
+_CLIENT: Any = None
 
 
-def _get_project_root() -> str:
-  """Resolve project root directory."""
-  return get_project_root()
+def _get_client() -> Any:
+  """Lazily construct HTTP client; prefer polite_http when installed, else stdlib urllib."""
+  global _CLIENT
+  if _CLIENT is None:
+    try:
+      from polite_http import http_client
+      _CLIENT = http_client.HttpClient(BASE_URL, qps=5.0)
+    except Exception:
+      _CLIENT = StandardHttpClient(BASE_URL, qps=5.0)
+  return _CLIENT
 
 
 def _load_sample_fixture(filename: str) -> Any:
   """Load a synthetic fixture file from sample_data/ or assets/."""
-  root = _get_project_root()
+  root = get_project_root()
   candidates = (
       os.path.join(root, "sample_data", filename),
       os.path.join(root, "assets", filename),
@@ -197,11 +185,6 @@ def _load_sample_fixture(filename: str) -> Any:
   return None
 
 
-def _to_relative_path(path: str) -> str:
-  """Convert path inside project root to a relative path."""
-  return to_relative_path(path, root=_get_project_root())
-
-
 def _fail_error(result: dict[str, Any]) -> None:
   """Emit structured JSON error to stderr and exit non-zero."""
   print(json.dumps(result, indent=2), file=sys.stderr)
@@ -214,40 +197,31 @@ def _append_query_params(url: str, params: list[tuple[str, Any]]) -> str:
 
 
 def _write_json(data: Any, output_path: str) -> None:
-  """Write a Python object as indented JSON to output_path."""
+  """Write a Python object as indented JSON to output_path and emit status JSON."""
   if not output_path or not output_path.strip():
     raise ValueError("--output path must be non-empty")
-  out_dir = os.path.dirname(output_path)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
 
-  payload = (
-      {
-          **data,
-          "_license_notice": (
-              "Data from the ChEMBL Database. Please review the licensing terms at"
-              " https://www.ebi.ac.uk/chembl/"
-          ),
-      }
-      if isinstance(data, dict)
-      else data
-  )
-
-  with open(output_path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2)
-    f.write("\n")
+  payload = {**data, "_license_notice": _FILE_LICENSE_NOTICE} if isinstance(data, dict) else data
+  write_json_file(output_path, payload, trailing_newline=True)
 
   print(
       json.dumps(
           {
               "status": "success",
-              "output_file": _to_relative_path(output_path),
+              "output_file": to_relative_path(output_path),
               "size_bytes": os.path.getsize(output_path),
               "license_notice": _LICENSE_NOTICE,
           },
           indent=2,
       )
   )
+
+
+def _emit_json_result(result: Any, output_path: str) -> None:
+  """Fail closed on JSON error payload, else write output JSON."""
+  if isinstance(result, dict) and result.get("status") == "error":
+    _fail_error(result)
+  _write_json(result, output_path)
 
 
 def _write_binary_file(output_path: str, content: bytes, message: str) -> dict[str, Any]:
@@ -263,18 +237,6 @@ def _write_binary_file(output_path: str, content: bytes, message: str) -> dict[s
       "size_bytes": len(content),
       "license_notice": _LICENSE_NOTICE,
   }
-
-
-def normalize_value_to_nm(raw_val: Any, raw_units: str | None) -> float | None:
-  """Convert a finite molar concentration value to nM (case-sensitive units)."""
-  factor = UNIT_CONVERSION_TO_NM.get((raw_units or "").strip())
-  if factor is None:
-    return None
-  val_float = parse_finite_float(raw_val)
-  if val_float is None:
-    return None
-  norm_nm = val_float * factor
-  return round(norm_nm, 4) if math.isfinite(norm_nm) else None
 
 
 def _normalize_activity_records(data: dict[str, Any]) -> dict[str, Any]:
@@ -293,9 +255,10 @@ def _normalize_activity_records(data: dict[str, Any]) -> dict[str, Any]:
 def _make_request(url: str) -> dict[str, Any]:
   """Send HTTP GET request to url and return parsed JSON."""
   try:
-    if hasattr(_CLIENT, "fetch_json"):
-      return _CLIENT.fetch_json(url)
-    content = _CLIENT.fetch_bytes(url)
+    client = _get_client()
+    if hasattr(client, "fetch_json"):
+      return client.fetch_json(url)
+    content = client.fetch_bytes(url)
     return json.loads(content.decode("utf-8"))
   except Exception as e:
     return {
@@ -307,9 +270,9 @@ def _make_request(url: str) -> dict[str, Any]:
 def _download_binary(url: str, output_path: str) -> dict[str, Any]:
   """Download binary content from url and save to output_path."""
   try:
-    content = _CLIENT.fetch_bytes(url)
+    content = _get_client().fetch_bytes(url)
     return _write_binary_file(
-        output_path, content, f"Saved to {_to_relative_path(output_path)}"
+        output_path, content, f"Saved to {to_relative_path(output_path)}"
     )
   except Exception as e:
     return {"status": "error", "message": f"Download failed: {e}"}
@@ -354,36 +317,34 @@ def _build_url(
       raise ValueError(f"--offset must be >= 0, got {offset}")
     params.append(("offset", offset))
   if filters:
-    for f in filters:
-      if "=" not in f or not f.split("=", 1)[0].strip():
-        raise ValueError(f"Invalid --filter '{f}': expected KEY=VALUE")
-      k, v = f.split("=", 1)
-      params.append((k.strip(), v))
+    for raw_filter in filters:
+      key, sep, val = raw_filter.partition("=")
+      key = key.strip()
+      if not sep or not key:
+        raise ValueError(f"Invalid --filter '{raw_filter}': expected KEY=VALUE")
+      params.append((key, val))
 
   return _append_query_params(url, params)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
   """Check ChEMBL API status."""
-  if getattr(args, "mock", False):
+  if args.mock:
     result = {
         "status": "UP",
-        "chembl_release": "ChEMBL_34",
+        "chembl_release": CHEMBL_RELEASE,
         "mock": True,
     }
   else:
     result = _make_request(f"{BASE_URL}/status.json")
-  if isinstance(result, dict) and result.get("status") == "error":
-    _fail_error(result)
-  _write_json(result, args.output)
+  _emit_json_result(result, args.output)
 
 
 def cmd_generic(args: argparse.Namespace) -> None:
   """Handle generic queries for standard ChEMBL endpoints."""
   cmd = args.command
-  is_mock = getattr(args, "mock", False)
 
-  if is_mock:
+  if args.mock:
     if args.search and ENDPOINT_MAP.get(cmd, cmd) not in SEARCHABLE_ENDPOINTS:
       _fail_error({"status": "error", "message": f"Endpoint '{cmd}' does not support --search"})
     result = _handle_generic_mock(args)
@@ -406,7 +367,7 @@ def cmd_generic(args: argparse.Namespace) -> None:
   if isinstance(result, dict) and result.get("status") == "error":
     _fail_error(result)
 
-  if cmd == "activity" and getattr(args, "normalize", False):
+  if cmd == "activity" and args.normalize:
     result = _normalize_activity_records(result)
 
   _write_json(result, args.output)
@@ -414,18 +375,15 @@ def cmd_generic(args: argparse.Namespace) -> None:
 
 def _mock_molecule(args: argparse.Namespace, cid: str) -> dict[str, Any]:
   """Synthesize or load mock response for the molecule endpoint."""
-  search_q = getattr(args, "search", None)
-  if search_q:
-    q_lower = search_q.lower()
-    mol = (
-        _load_sample_fixture("chembl25_aspirin.json")
-        if ("aspirin" in q_lower or "chembl25" in q_lower)
-        else None
-    )
+  if args.search:
+    q_lower = args.search.lower()
+    mol = None
+    if "aspirin" in q_lower or "chembl25" in q_lower:
+      mol = _load_sample_fixture("chembl25_aspirin.json")
     if not mol:
       mol = {
           "molecule_chembl_id": "CHEMBL_SEARCH_1",
-          "pref_name": search_q.upper(),
+          "pref_name": args.search.upper(),
           "max_phase": 2,
           "molecule_structures": {
               "canonical_smiles": "c1ccccc1",
@@ -472,7 +430,6 @@ def _mock_molecule(args: argparse.Namespace, cid: str) -> dict[str, Any]:
           "psa": 65.0,
           "rtb": 3,
           "num_ro5_violations": 0,
-          "ro5_violations": 0,
       },
   }
 
@@ -561,7 +518,7 @@ def _handle_generic_mock(args: argparse.Namespace) -> dict[str, Any]:
 
 def _run_smiles_search(args: argparse.Namespace, endpoint_path: str) -> None:
   """Execute a SMILES-based search (similarity or substructure) and write output JSON."""
-  if getattr(args, "mock", False):
+  if args.mock:
     result = _load_sample_fixture("similarity_aspirin.json") or {
         "molecules": [],
         "page_meta": {"total_count": 0},
@@ -574,9 +531,7 @@ def _run_smiles_search(args: argparse.Namespace, endpoint_path: str) -> None:
       params.append(("offset", args.offset))
     url = _append_query_params(f"{BASE_URL}/{endpoint_path}", params)
     result = _make_request(url)
-  if isinstance(result, dict) and result.get("status") == "error":
-    _fail_error(result)
-  _write_json(result, args.output)
+  _emit_json_result(result, args.output)
 
 
 def cmd_similarity(args: argparse.Namespace) -> None:
@@ -600,19 +555,17 @@ def _emit_binary_result(result: dict[str, Any]) -> None:
 
 def cmd_image(args: argparse.Namespace) -> None:
   """Download compound 2D structure image."""
-  if not args.output or not args.output.strip():
-    _fail_error({"status": "error", "message": "--output path must be non-empty"})
-
-  if getattr(args, "mock", False):
-    fixture_bytes = (
-        (_load_sample_fixture("chembl25_aspirin.svg") if args.id.upper() == "CHEMBL25" else None)
-        or _load_sample_fixture("structure_fallback.svg")
-        or b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='50'>Structure</text></svg>"
-    )
+  if args.mock:
+    fixture_bytes = _load_sample_fixture("chembl25_aspirin.svg") if args.id.upper() == "CHEMBL25" else None
+    if not fixture_bytes:
+      fixture_bytes = (
+          _load_sample_fixture("structure_fallback.svg")
+          or b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='50'>Structure</text></svg>"
+      )
     result = _write_binary_file(
         args.output,
         fixture_bytes,
-        f"Saved mock image to {_to_relative_path(args.output)}",
+        f"Saved mock image to {to_relative_path(args.output)}",
     )
   else:
     encoded_id = urllib.parse.quote(args.id, safe="")
@@ -635,18 +588,15 @@ def cmd_molecule_download(args: argparse.Namespace) -> None:
   chembl_id = args.id
   if not chembl_id or not chembl_id.strip():
     _fail_error({"status": "error", "message": "--id is required for --dl_format"})
-  if not args.output or not args.output.strip():
-    _fail_error({"status": "error", "message": "--output path must be non-empty"})
 
-  if getattr(args, "mock", False):
-    fixture_bytes = (
-        (_load_sample_fixture("chembl25_aspirin.sdf") if chembl_id.upper() == "CHEMBL25" else None)
-        or f"{chembl_id}\nMock 3D\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n$$$$\n".encode("utf-8")
-    )
+  if args.mock:
+    fixture_bytes = _load_sample_fixture("chembl25_aspirin.sdf") if chembl_id.upper() == "CHEMBL25" else None
+    if not fixture_bytes:
+      fixture_bytes = f"{chembl_id}\nMock 3D\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n$$$$\n".encode("utf-8")
     result = _write_binary_file(
         args.output,
         fixture_bytes,
-        f"Saved mock {fmt.upper()} to {_to_relative_path(args.output)}",
+        f"Saved mock {fmt.upper()} to {to_relative_path(args.output)}",
     )
   else:
     encoded_id = urllib.parse.quote(chembl_id, safe="")

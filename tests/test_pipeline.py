@@ -24,8 +24,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(PROJECT_ROOT, "scripts"))
+
+import run_pipeline
+
 PIPELINE_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "run_pipeline.py")
 GEN_DASHBOARD_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "generate_dashboard.py")
 VIS_COMPOUND_SCRIPT = os.path.join(PROJECT_ROOT, "scripts", "visualize_compound.py")
@@ -197,41 +202,18 @@ class TestPipelineIntegration(unittest.TestCase):
       json.dump([1, 2, 3], f)
 
     out_html = os.path.join(self.temp_dir, "out.html")
-
-    # generate_dashboard.py nonexistent compound_json
-    r1 = subprocess.run(
-        [sys.executable, GEN_DASHBOARD_SCRIPT, "--compound_json", os.path.join(self.temp_dir, "nope.json"), "-o", out_html],
-        capture_output=True, text=True,
-    )
-    self.assertNotEqual(r1.returncode, 0)
-
-    # generate_dashboard.py non-object JSON
-    r2 = subprocess.run(
-        [sys.executable, GEN_DASHBOARD_SCRIPT, "--compound_json", bad_json, "-o", out_html],
-        capture_output=True, text=True,
-    )
-    self.assertNotEqual(r2.returncode, 0)
-
-    # visualize_compound.py nonexistent sdf_file
     mol_ok = os.path.join(PROJECT_ROOT, "sample_data", "chembl25_aspirin.json")
-    r3 = subprocess.run(
-        [sys.executable, VIS_COMPOUND_SCRIPT, "--molecule_json", mol_ok, "--sdf_file", os.path.join(self.temp_dir, "nope.sdf"), "--output_html", out_html],
-        capture_output=True, text=True,
+    cases = (
+        ("missing_compound_json", [sys.executable, GEN_DASHBOARD_SCRIPT, "--compound_json", os.path.join(self.temp_dir, "nope.json"), "-o", out_html]),
+        ("non_object_json", [sys.executable, GEN_DASHBOARD_SCRIPT, "--compound_json", bad_json, "-o", out_html]),
+        ("missing_sdf_file", [sys.executable, VIS_COMPOUND_SCRIPT, "--molecule_json", mol_ok, "--sdf_file", os.path.join(self.temp_dir, "nope.sdf"), "--output_html", out_html]),
+        ("missing_artifact_dir", [sys.executable, PIPELINE_SCRIPT, "--molecule", "CHEMBL25", "--mock", "--artifact_dir", os.path.join(self.temp_dir, "missing_dir"), "-o", self.temp_dir]),
+        ("empty_output_dir", [sys.executable, PIPELINE_SCRIPT, "--molecule", "CHEMBL25", "--mock", "-o", ""]),
     )
-    self.assertNotEqual(r3.returncode, 0)
-
-    # run_pipeline.py nonexistent --artifact_dir and empty -o
-    r4 = subprocess.run(
-        [sys.executable, PIPELINE_SCRIPT, "--molecule", "CHEMBL25", "--mock", "--artifact_dir", os.path.join(self.temp_dir, "missing_dir"), "-o", self.temp_dir],
-        capture_output=True, text=True,
-    )
-    self.assertNotEqual(r4.returncode, 0)
-
-    r5 = subprocess.run(
-        [sys.executable, PIPELINE_SCRIPT, "--molecule", "CHEMBL25", "--mock", "-o", ""],
-        capture_output=True, text=True,
-    )
-    self.assertNotEqual(r5.returncode, 0)
+    for label, cmd in cases:
+      with self.subTest(case=label):
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
 
   def test_no_normalize_cli_summary_text(self):
     """Verify --no_normalize summary does not claim records were normalized."""
@@ -255,10 +237,6 @@ class TestPipelineIntegration(unittest.TestCase):
 
   def test_pipeline_fails_closed_on_primary_api_error_and_empty_smiles_no_aspirin(self):
     """Verify run_pipeline exits non-zero on primary API error and never fabricates Aspirin on empty SMILES."""
-    sys.path.insert(0, os.path.join(PROJECT_ROOT, "scripts"))
-    import run_pipeline
-    from unittest import mock
-
     # 1. Primary molecule fetch failure must exit non-zero
     with mock.patch.object(run_pipeline, "run_cmd", return_value=(1, "", '{"status":"error","message":"HTTP 404"}')):
       with mock.patch.object(sys, "argv", ["run_pipeline.py", "--molecule", "INVALID999", "-o", self.temp_dir]):
@@ -332,10 +310,6 @@ class TestPipelineIntegration(unittest.TestCase):
 
   def test_license_guard_creation_isolated(self):
     """Verify verify_license_guard creates file in isolated dir and tolerates read-only errors."""
-    sys.path.insert(0, os.path.join(PROJECT_ROOT, "scripts"))
-    import run_pipeline
-    from unittest import mock
-
     iso_root = os.path.join(self.temp_dir, "iso_ws")
     os.makedirs(iso_root, exist_ok=True)
     with mock.patch.object(run_pipeline, "get_workspace_root", return_value=iso_root):

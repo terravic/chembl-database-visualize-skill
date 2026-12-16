@@ -29,15 +29,20 @@ import re
 from typing import Any
 
 from _common import (
+    CHEMBL_RELEASE,
+    COLOR_AMBER,
+    COLOR_EMERALD,
+    COLOR_INDIGO,
+    COLOR_TEAL,
+    build_dashboard_payload,
     configure_stdio,
-    has_3d_sdf,
+    format_phase_label,
     load_json_object_cli,
     load_text_file_cli,
     non_empty_str,
-    parse_finite_float,
+    parse_clinical_phase,
     resolve_clinical_data,
     to_relative_path,
-    utc_now_iso,
     write_text_file,
 )
 from visualize_bioactivity import render_bioactivity_card
@@ -45,6 +50,31 @@ from visualize_compound import render_compound_card, sanitize_svg
 from visualize_similarity import render_similarity_gallery
 
 _SCRIPT_TAG_RE = re.compile(r"<(?=script\b)", re.IGNORECASE)
+_MAX_CLINICAL_ROWS = 8
+_CHEMBL_DISPLAY_RELEASE = CHEMBL_RELEASE.replace("_", " ")
+
+_THEME_BUTTON_SPECS = (
+    (
+        "themeBtnLight",
+        "light",
+        "Light theme",
+        '<circle cx="12" cy="12" r="4"></circle>'
+        '<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>',
+    ),
+    (
+        "themeBtnDark",
+        "dark",
+        "Dark theme",
+        '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>',
+    ),
+    (
+        "themeBtnSystem",
+        "system",
+        "System theme",
+        '<rect x="2" y="3" width="20" height="14" rx="2"></rect>'
+        '<path d="M8 21h8M12 17v4"></path>',
+    ),
+)
 
 _DISCLAIMER_TEXT = (
     "Disclaimer: ChEMBL bioactivity values, molecular properties, and"
@@ -75,10 +105,75 @@ _CLINICAL_PHASES = (
 )
 
 
-def _parse_clinical_phase(max_phase: Any) -> int:
-  """Parse ChEMBL max_phase (e.g. 4 or '4.0') into an integer stage index."""
-  parsed = parse_finite_float(max_phase)
-  return int(parsed) if parsed is not None else 0
+def _render_theme_selector_html() -> str:
+  """Render the icon-only 3-way Light / Dark / System theme selector (zero visible text)."""
+  buttons = "\n".join(
+      f"""          <button type="button" id="{btn_id}" class="theme-selector-btn" data-theme="{mode}" title="{label}" aria-label="{label}" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{svg_body}</svg>
+          </button>"""
+      for btn_id, mode, label, svg_body in _THEME_BUTTON_SPECS
+  )
+  return f"""        <div id="themeSelector" class="theme-selector" role="group" aria-label="Color theme">
+{buttons}
+        </div>"""
+
+
+def _render_timeline_nodes(curr_phase: int, first_approval: Any) -> str:
+  nodes = []
+  for name, level in _CLINICAL_PHASES:
+    is_completed = level <= curr_phase and curr_phase > 0
+    is_current = level == curr_phase
+    if is_completed:
+      dot_style = f"background-color:{COLOR_EMERALD};border-color:{COLOR_EMERALD};color:#FFFFFF;"
+    elif is_current:
+      dot_style = f"background-color:{COLOR_TEAL};border-color:{COLOR_TEAL};color:#FFFFFF;"
+    else:
+      dot_style = "background-color:var(--bg-page);border-color:var(--border);color:var(--text-secondary);"
+
+    approval_note = (
+        f'<span class="stage-meta">First Approval {html.escape(str(first_approval))}</span>'
+        if (level == 4 and first_approval)
+        else ""
+    )
+    nodes.append(
+        f"""
+        <div class="stage-step">
+          <div class="stage-node" style="{dot_style}">{level}</div>
+          <span class="stage-label">{name}</span>
+          {approval_note}
+        </div>
+        """
+    )
+  return "".join(nodes)
+
+
+def _render_mechanism_rows(mechanisms: list[dict[str, Any]]) -> str:
+  rows = [
+      f"""
+        <tr class="table-row">
+          <td class="cell-mono" style="font-weight:600">{html.escape(str(mech.get("mechanism_of_action") or "Unknown Mechanism"))}</td>
+          <td class="cell-mono" style="color:{COLOR_TEAL};font-weight:600">{html.escape(str(mech.get("action_type") or "MODULATOR"))}</td>
+          <td class="cell-mono">{html.escape(str(mech.get("target_name") or "Target"))}</td>
+          <td class="cell-mono mono-secondary">{html.escape(str(mech.get("target_chembl_id") or "-"))}</td>
+        </tr>
+        """
+      for mech in mechanisms[:_MAX_CLINICAL_ROWS]
+  ]
+  return "".join(rows) if rows else '<tr><td colspan="4" class="empty-table-cell">No mechanism annotations recorded</td></tr>'
+
+
+def _render_indication_rows(indications: list[dict[str, Any]]) -> str:
+  rows = [
+      f"""
+        <tr class="table-row">
+          <td class="cell-mono" style="font-weight:600">{html.escape(str(ind.get("mesh_heading") or ind.get("efo_term") or "Indication"))}</td>
+          <td class="cell-mono mono-secondary">{html.escape(str(ind.get("atc_code") or "-"))}</td>
+          <td class="cell-mono" style="color:{COLOR_EMERALD};font-weight:600">{html.escape(format_phase_label(ind.get("max_phase_for_ind"), default="Clinical"))}</td>
+        </tr>
+        """
+      for ind in indications[:_MAX_CLINICAL_ROWS]
+  ]
+  return "".join(rows) if rows else '<tr><td colspan="3" class="empty-table-cell">No clinical indications recorded</td></tr>'
 
 
 def render_clinical_tracker(
@@ -88,84 +183,12 @@ def render_clinical_tracker(
   """Render flat Bento clinical development timeline, mechanisms, and indications."""
   mol = compound_data or {}
   max_phase = mol.get("max_phase")
-  first_approval = mol.get("first_approval")
   mechanisms, indications = resolve_clinical_data(compound_data, drug_data)
 
   if max_phase is None and not mechanisms and not indications:
     return ""
 
-  curr_phase = _parse_clinical_phase(max_phase)
-
-  timeline_nodes = []
-  for name, level in _CLINICAL_PHASES:
-    is_completed = level <= curr_phase and curr_phase > 0
-    is_current = level == curr_phase
-    if is_completed:
-      dot_style = "background-color:#059669;border-color:#059669;color:#FFFFFF;"
-    elif is_current:
-      dot_style = "background-color:#0D9488;border-color:#0D9488;color:#FFFFFF;"
-    else:
-      dot_style = "background-color:var(--bg-page);border-color:var(--border);color:var(--text-secondary);"
-
-    approval_note = (
-        f'<span class="stage-meta">First Approval {html.escape(str(first_approval))}</span>'
-        if (level == 4 and first_approval)
-        else ""
-    )
-
-    timeline_nodes.append(
-        f"""
-        <div class="stage-step">
-          <div class="stage-node" style="{dot_style}">{level}</div>
-          <span class="stage-label">{name}</span>
-          {approval_note}
-        </div>
-        """
-    )
-
-  mech_rows = []
-  for m in mechanisms[:8]:
-    m_name = str(m.get("mechanism_of_action") or "Unknown Mechanism")
-    action_type = str(m.get("action_type") or "MODULATOR")
-    target_name = str(m.get("target_name") or "Target")
-    t_id = str(m.get("target_chembl_id") or "-")
-    mech_rows.append(
-        f"""
-        <tr class="table-row">
-          <td class="cell-mono" style="font-weight:600">{html.escape(m_name)}</td>
-          <td class="cell-mono" style="color:#0D9488;font-weight:600">{html.escape(action_type)}</td>
-          <td class="cell-mono">{html.escape(target_name)}</td>
-          <td class="cell-mono mono-secondary">{html.escape(t_id)}</td>
-        </tr>
-        """
-    )
-
-  ind_rows = []
-  for ind in indications[:8]:
-    term = str(ind.get("mesh_heading") or ind.get("efo_term") or "Indication")
-    atc = str(ind.get("atc_code") or "-")
-    ind_phase = ind.get("max_phase_for_ind")
-    p_str = f"Phase {ind_phase}" if ind_phase is not None else "Clinical"
-    ind_rows.append(
-        f"""
-        <tr class="table-row">
-          <td class="cell-mono" style="font-weight:600">{html.escape(term)}</td>
-          <td class="cell-mono mono-secondary">{html.escape(atc)}</td>
-          <td class="cell-mono" style="color:#059669;font-weight:600">{html.escape(p_str)}</td>
-        </tr>
-        """
-    )
-
-  mech_body = (
-      "".join(mech_rows)
-      if mech_rows
-      else '<tr><td colspan="4" class="empty-table-cell">No mechanism annotations recorded</td></tr>'
-  )
-  ind_body = (
-      "".join(ind_rows)
-      if ind_rows
-      else '<tr><td colspan="3" class="empty-table-cell">No clinical indications recorded</td></tr>'
-  )
+  curr_phase = parse_clinical_phase(max_phase)
 
   return f"""
 <section class="bento-panel" id="clinical-section">
@@ -177,7 +200,7 @@ def render_clinical_tracker(
   </div>
 
   <div class="stage-timeline-bar">
-    {"".join(timeline_nodes)}
+    {_render_timeline_nodes(curr_phase, mol.get("first_approval"))}
   </div>
 
   <div class="bento-grid-2">
@@ -196,7 +219,7 @@ def render_clinical_tracker(
             </tr>
           </thead>
           <tbody>
-            {mech_body}
+            {_render_mechanism_rows(mechanisms)}
           </tbody>
         </table>
       </div>
@@ -216,7 +239,7 @@ def render_clinical_tracker(
             </tr>
           </thead>
           <tbody>
-            {ind_body}
+            {_render_indication_rows(indications)}
           </tbody>
         </table>
       </div>
@@ -228,7 +251,7 @@ def render_clinical_tracker(
 
 def render_relationship_node_map_section() -> str:
   """Render the Interactive Relationship Node Map component."""
-  return """
+  return f"""
 <section class="bento-panel" id="relationship-map-section">
   <div class="bento-header">
     <div class="header-title-group">
@@ -252,10 +275,10 @@ def render_relationship_node_map_section() -> str:
     <div class="viz-legend">
       <span class="mono-meta">Drag any node to inspect connectivity &middot; Scroll or use controls to zoom.</span>
       <div class="viz-legend-inline">
-        <span class="legend-item"><span class="legend-dot" style="background:#4F46E5"></span>Query Compound</span>
-        <span class="legend-item"><span class="legend-dot" style="background:#059669"></span>High Similarity (&ge;90%)</span>
-        <span class="legend-item"><span class="legend-dot" style="background:#0D9488"></span>Primary Analog (85&ndash;89%)</span>
-        <span class="legend-item"><span class="legend-dot" style="background:#D97706"></span>Moderate Analog (&lt;85%)</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{COLOR_INDIGO}"></span>Query Compound</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{COLOR_EMERALD}"></span>High Similarity (&ge;90%)</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{COLOR_TEAL}"></span>Primary Analog (85&ndash;89%)</span>
+        <span class="legend-item"><span class="legend-dot" style="background:{COLOR_AMBER}"></span>Moderate Analog (&lt;85%)</span>
       </div>
     </div>
   </div>
@@ -277,9 +300,7 @@ def build_full_dashboard(
   sanitized_svg = sanitize_svg(svg_content) if svg_content else None
 
   compound_section = (
-      render_compound_card(
-          compound_data, sdf_content, sanitized_svg, _svg_sanitized=True
-      )
+      render_compound_card(compound_data, sdf_content, sanitized_svg)
       if compound_data
       else ""
   )
@@ -296,55 +317,46 @@ def build_full_dashboard(
       render_similarity_gallery(similarity_data) if similarity_data else ""
   )
 
-  mechanisms, indications = resolve_clinical_data(compound_data, drug_data)
-
-  embedded_payload = {
-      "metadata": {
-          "title": title,
-          "generated_at": utc_now_iso(),
-          "chembl_release": "ChEMBL_34",
-          "skill_version": "2.0.0",
-          "disclaimer": _DISCLAIMER_TEXT,
-      },
-      "query_context": query_context or {},
-      "molecule": compound_data,
-      "structures": {
-          "has_3d": has_3d_sdf(sdf_content),
-          "sdf": sdf_content or "",
-          "svg": sanitized_svg or "",
-      },
-      "bioactivities": activity_data.get("activities", []) if activity_data else [],
-      "mechanisms": mechanisms,
-      "indications": indications,
-      "similarities": similarity_data.get("molecules", []) if similarity_data else [],
-  }
+  embedded_payload = build_dashboard_payload(
+      title=title,
+      disclaimer=_DISCLAIMER_TEXT,
+      query_context=query_context,
+      compound_data=compound_data,
+      sdf_content=sdf_content,
+      svg_content=sanitized_svg,
+      activity_data=activity_data,
+      drug_data=drug_data,
+      similarity_data=similarity_data,
+  )
   json_str = (
-      json.dumps(embedded_payload)
+      json.dumps(embedded_payload, separators=(",", ":"))
       .replace("<", "\\u003c")
       .replace(">", "\\u003e")
       .replace("&", "\\u0026")
   )
-  safe_sdf = (
-      (sdf_content or "")
-      .replace("</", "<\\/")
-      .replace("<!--", "<\\!--")
-  )
-  safe_sdf = _SCRIPT_TAG_RE.sub(lambda _: "<\\", safe_sdf)
+  raw_sdf = sdf_content or ""
+  if "<" in raw_sdf:
+    safe_sdf = _SCRIPT_TAG_RE.sub(
+        r"<\\",
+        raw_sdf.replace("</", "<\\/").replace("<!--", "<\\!--"),
+    )
+  else:
+    safe_sdf = raw_sdf
 
-  q_type = (query_context or {}).get("type") or (
-      "Compound Lookup" if compound_data else "Analytics Query"
-  )
-  q_val = (query_context or {}).get("value") or (
-      compound_data.get("molecule_chembl_id") if compound_data else title
-  )
+  ctx = query_context or {}
+  q_type = ctx.get("type") or ("Compound Lookup" if compound_data else "Analytics Query")
+  q_val = ctx.get("value") or (compound_data or {}).get("molecule_chembl_id") or title
 
   return f"""<!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <meta name="description" content="Interactive ChEMBL molecular structure, bioactivity potency, and chemical similarity analytics dashboard for {html.escape(title)}."/>
   <title>{html.escape(title)} - ChEMBL Analytics</title>
+
+  <script>
+{_THEME_INIT_JS}  </script>
 
   <!-- Typography Pairing: DM Sans & IBM Plex Mono -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/dm-sans@5.0.0/index.min.css"/>
@@ -359,27 +371,12 @@ def build_full_dashboard(
     <div class="header-inner">
       <div class="brand-hierarchy">
         <h1 class="page-title">{html.escape(title)}</h1>
-        <span class="query-tag">{html.escape(q_type)}: {html.escape(str(q_val))} &middot; ChEMBL 34</span>
+        <span class="query-tag">{html.escape(q_type)}: {html.escape(str(q_val))} &middot; {_CHEMBL_DISPLAY_RELEASE}</span>
       </div>
       <div class="header-controls">
         <button type="button" id="export-json-btn" onclick="exportDataJSON()" class="btn-control">Export JSON</button>
-        <!-- Theme Switcher Button -->
-        <button id="theme-toggle-btn" type="button" onclick="toggleTheme()" aria-label="Toggle theme" class="theme-switch-btn">
-          <svg id="theme-light-label" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="4"></circle>
-            <path d="M12 2v2"></path>
-            <path d="M12 20v2"></path>
-            <path d="m4.93 4.93 1.41 1.41"></path>
-            <path d="m17.66 17.66 1.41 1.41"></path>
-            <path d="M2 12h2"></path>
-            <path d="M20 12h2"></path>
-            <path d="m6.34 17.66-1.41 1.41"></path>
-            <path d="m19.07 4.93-1.41 1.41"></path>
-          </svg>
-          <svg id="theme-dark-label" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
-          </svg>
-        </button>
+        <!-- 3-Way Icon-Only Theme Selector (Light / Dark / System) -->
+{_render_theme_selector_html()}
       </div>
     </div>
   </header>
@@ -466,6 +463,33 @@ def main() -> None:
   print(f"Generated standalone dashboard HTML at {to_relative_path(args.output)}")
 
 
+# Runs synchronously in <head> before first paint to prevent a light/dark flash (FOUC).
+_THEME_INIT_JS = r"""    (function () {
+      let mode = 'system';
+      try {
+        const saved = window.localStorage ? window.localStorage.getItem('chembl-theme') : null;
+        if (saved === 'light' || saved === 'dark' || saved === 'system') {
+          mode = saved;
+        }
+      } catch (e) {
+        // Sandboxed iframes may throw SecurityError when accessing localStorage.
+      }
+      const prefersDark = Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      const isDark = mode === 'dark' || (mode === 'system' && prefersDark);
+      const htmlEl = document.documentElement;
+      htmlEl.classList.toggle('dark', isDark);
+      htmlEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
+      htmlEl.setAttribute('data-theme-mode', mode);
+    })();
+"""
+
+_DARK_THEME_VARS = """      --bg-page: #0D0E11;
+      --bg-surface: #16171D;
+      --border: #292A30;
+      --text-primary: #ECE8E2;
+      --text-secondary: #9A9895;
+      --chart-grid: #292A30;"""
+
 _DASHBOARD_CSS = r"""    /* =========================================================================
        Color Tokens & Theme Specification
        Light Mode:
@@ -499,15 +523,16 @@ _DASHBOARD_CSS = r"""    /* ====================================================
     }
 
     html.dark,
-    :root.dark,
     body.dark,
     html[data-theme="dark"] {
-      --bg-page: #0D0E11;
-      --bg-surface: #16171D;
-      --border: #292A30;
-      --text-primary: #ECE8E2;
-      --text-secondary: #9A9895;
-      --chart-grid: #292A30;
+""" + _DARK_THEME_VARS + r"""
+    }
+
+    /* No-JS / pre-hydration fallback for OS dark preference when light is not explicitly set. */
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+""" + _DARK_THEME_VARS + r"""
+      }
     }
 
     *, *::before, *::after {
@@ -575,39 +600,51 @@ _DASHBOARD_CSS = r"""    /* ====================================================
       gap: 10px;
     }
 
-    /* Theme Toggle Button */
-    .theme-switch-btn {
-      width: 34px;
-      height: 34px;
-      border-radius: 6px;
+    /* Segmented 3-Way Icon-Only Theme Selector */
+    .theme-selector {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 7px;
       border: 1px solid var(--border);
-      background-color: var(--bg-surface);
-      color: var(--text-primary);
+      background-color: var(--bg-page);
+    }
+
+    .theme-selector-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 5px;
+      background-color: transparent;
+      color: var(--text-secondary);
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      transition: border-color 0.15s ease, color 0.15s ease;
+      padding: 0;
+      transition: background-color 0.15s ease, color 0.15s ease;
     }
 
-    .theme-switch-btn:hover {
-      border-color: var(--viz-teal);
-      color: var(--viz-teal);
+    .theme-selector-btn:hover {
+      background-color: var(--bg-surface);
+      color: var(--text-primary);
     }
 
-    html.dark #theme-light-label,
-    html[data-theme="dark"] #theme-light-label {
+    .theme-selector-btn:focus-visible {
+      outline: 2px solid var(--viz-teal);
+      outline-offset: 1px;
+    }
+
+    .theme-selector-btn.active,
+    .theme-selector-btn[aria-pressed="true"] {
+      background-color: var(--viz-teal);
+      color: #FFFFFF;
+    }
+
+    .theme-selector-btn svg {
       display: block;
-    }
-    html.dark #theme-dark-label,
-    html[data-theme="dark"] #theme-dark-label {
-      display: none;
-    }
-    html:not(.dark) #theme-light-label {
-      display: none;
-    }
-    html:not(.dark) #theme-dark-label {
-      display: block;
+      pointer-events: none;
     }
 
     /* Action & Control Buttons */
@@ -762,8 +799,10 @@ _DASHBOARD_CSS = r"""    /* ====================================================
     }
 
     /* Visualization Viewports */
-    .viz-viewport-2d {
-      height: 240px;
+    .viz-viewport-2d,
+    .viz-viewport-3d,
+    .viz-viewport-radar,
+    .viz-viewport-hist {
       display: flex;
       align-items: center;
       justify-content: center;
@@ -772,54 +811,31 @@ _DASHBOARD_CSS = r"""    /* ====================================================
       cursor: grab;
     }
 
-    .viz-viewport-2d:active {
+    .viz-viewport-2d:active,
+    .viz-viewport-3d:active,
+    .viz-viewport-radar:active,
+    .viz-viewport-hist:active {
       cursor: grabbing;
+    }
+
+    .viz-viewport-2d {
+      height: 240px;
     }
 
     .viz-viewport-3d {
       height: 256px;
       min-height: 256px;
       width: 100%;
-      position: relative;
       background-color: var(--bg-surface);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      cursor: grab;
-    }
-
-    .viz-viewport-3d:active {
-      cursor: grabbing;
     }
 
     .viz-viewport-radar {
       height: 260px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      position: relative;
-      cursor: grab;
-    }
-
-    .viz-viewport-radar:active {
-      cursor: grabbing;
     }
 
     .viz-viewport-hist {
       height: 240px;
       padding: 12px 16px 16px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-      position: relative;
-      cursor: grab;
-    }
-
-    .viz-viewport-hist:active {
-      cursor: grabbing;
     }
 
     .viz-viewport-network {
@@ -1328,20 +1344,30 @@ _DASHBOARD_CSS = r"""    /* ====================================================
 """
 
 _DASHBOARD_JS = r"""    // =========================================================================
-    // 1. Safe Theme Management & XML Escaping
+    // 1. Safe Theme Management, Shared Helpers & XML Escaping
     // =========================================================================
-    let draw3DConformer = null;
-    let renderPhysicsNetwork = null;
-    let stepPhysicsLoop = null;
+    const XML_ESCAPE_MAP = {
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    };
 
     function escapeXml(str) {
-      return String(str ?? '').replace(/[&<>"']/g, c => ({
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;'
-      }[c]));
+      return String(str ?? '').replace(/[&<>"']/g, c => XML_ESCAPE_MAP[c]);
+    }
+
+    function clampZoom(val, factor, min, max) {
+      return Math.min(max, Math.max(min, +(val * factor).toFixed(3)));
+    }
+
+    function syncToggleButtonGroup(selector, dataAttr, activeValue) {
+      document.querySelectorAll(selector).forEach(btn => {
+        const isSelected = btn.getAttribute(dataAttr) === activeValue;
+        btn.classList.toggle('active', isSelected);
+        btn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      });
     }
 
     function safeGetStorage(key) {
@@ -1362,33 +1388,69 @@ _DASHBOARD_JS = r"""    // =====================================================
       }
     }
 
-    function applyThemeState(isDark) {
+    const THEME_STORAGE_KEY = 'chembl-theme';
+    const THEME_BTN_SELECTOR = '#themeSelector .theme-selector-btn';
+    let currentThemeMode = 'system';
+
+    function normalizeThemeMode(mode) {
+      return mode === 'light' || mode === 'dark' || mode === 'system' ? mode : 'system';
+    }
+
+    function getSystemDarkMediaQuery() {
+      return window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+    }
+
+    function resolveEffectiveDark(mode, prefersDarkOverride) {
+      if (mode === 'dark') return true;
+      if (mode === 'light') return false;
+      if (typeof prefersDarkOverride === 'boolean') return prefersDarkOverride;
+      const mql = getSystemDarkMediaQuery();
+      return Boolean(mql && mql.matches);
+    }
+
+    function updateThemeButtons(mode) {
+      syncToggleButtonGroup(THEME_BTN_SELECTOR, 'data-theme', mode);
+    }
+
+    function applyThemeMode(mode, options) {
+      const opts = options || {};
+      const normalized = normalizeThemeMode(mode);
+      currentThemeMode = normalized;
+      if (opts.persist) {
+        safeSetStorage(THEME_STORAGE_KEY, normalized);
+      }
+      const isDark = resolveEffectiveDark(normalized, opts.prefersDarkOverride);
       const htmlEl = document.documentElement;
       htmlEl.classList.toggle('dark', isDark);
       htmlEl.setAttribute('data-theme', isDark ? 'dark' : 'light');
+      htmlEl.setAttribute('data-theme-mode', normalized);
       if (document.body) {
         document.body.classList.toggle('dark', isDark);
       }
-      if (typeof draw3DConformer === 'function') {
-        draw3DConformer();
-      }
-      if (typeof renderPhysicsNetwork === 'function') {
-        renderPhysicsNetwork();
-      }
-    }
-
-    function toggleTheme() {
-      const htmlEl = document.documentElement;
-      const isDark = !htmlEl.classList.contains('dark');
-      safeSetStorage('chembl-theme', isDark ? 'dark' : 'light');
-      applyThemeState(isDark);
+      updateThemeButtons(normalized);
     }
 
     (function initTheme() {
-      const savedTheme = safeGetStorage('chembl-theme');
-      const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-      const isDark = savedTheme === 'dark' || (!savedTheme && prefersDark);
-      applyThemeState(Boolean(isDark));
+      applyThemeMode(safeGetStorage(THEME_STORAGE_KEY), { persist: false });
+
+      document.querySelectorAll(THEME_BTN_SELECTOR).forEach(btn => {
+        btn.addEventListener('click', () => {
+          applyThemeMode(btn.getAttribute('data-theme'), { persist: true });
+        });
+      });
+
+      const mediaQuery = getSystemDarkMediaQuery();
+      if (!mediaQuery) return;
+      const onSystemThemeChange = e => {
+        if (currentThemeMode !== 'system') return;
+        const override = e && typeof e.matches === 'boolean' ? e.matches : undefined;
+        applyThemeMode('system', { persist: false, prefersDarkOverride: override });
+      };
+      if (typeof mediaQuery.addEventListener === 'function') {
+        mediaQuery.addEventListener('change', onSystemThemeChange);
+      } else if (typeof mediaQuery.addListener === 'function') {
+        mediaQuery.addListener(onSystemThemeChange);
+      }
     })();
 
     function exportDataJSON() {
@@ -1418,29 +1480,43 @@ _DASHBOARD_JS = r"""    // =====================================================
       hist: { scale: 1.0, tx: 0, ty: 0 }
     };
 
-    function getTargetContainer(target) {
-      const id = viewContainers[target];
-      return id ? document.getElementById(id) : null;
+    const viewElements = {};
+    let activePanTarget = null;
+    let panStartX = 0;
+    let panStartY = 0;
+    let panFramePending = false;
+    let panListenersBound = false;
+
+    function getTargetElements(target) {
+      let cached = viewElements[target];
+      if (!cached) {
+        const id = viewContainers[target];
+        const container = id ? document.getElementById(id) : null;
+        if (!container) return null;
+        const svg = container.querySelector('svg');
+        if (svg) svg.style.transformOrigin = 'center center';
+        cached = { container, svg };
+        viewElements[target] = cached;
+      }
+      return cached;
     }
 
-    function applyViewTransform(target) {
-      const container = getTargetContainer(target);
-      if (!container) return;
-      const svg = container.querySelector('svg');
-      const st = viewTransforms[target] || { scale: 1.0, tx: 0, ty: 0 };
-      container.setAttribute('data-zoom', String(st.scale));
-      if (svg) {
-        svg.style.transformOrigin = 'center center';
-        svg.style.transition = 'transform 0.14s ease-out';
-        svg.style.transform = 'translate(' + st.tx.toFixed(1) + 'px, ' + st.ty.toFixed(1) + 'px) scale(' + st.scale.toFixed(3) + ')';
+    function applyViewTransform(target, isDragging) {
+      const els = getTargetElements(target);
+      if (!els) return;
+      const st = viewTransforms[target];
+      els.container.setAttribute('data-zoom', String(st.scale));
+      if (els.svg) {
+        els.svg.style.transition = isDragging ? 'none' : 'transform 0.14s ease-out';
+        els.svg.style.transform = `translate(${st.tx.toFixed(1)}px, ${st.ty.toFixed(1)}px) scale(${st.scale.toFixed(3)})`;
       }
     }
 
     function zoomView(target, factor) {
       const st = viewTransforms[target];
       if (!st) return;
-      st.scale = Math.min(4.0, Math.max(0.4, +(st.scale * factor).toFixed(3)));
-      applyViewTransform(target);
+      st.scale = clampZoom(st.scale, factor, 0.4, 4.0);
+      applyViewTransform(target, false);
     }
 
     function resetView(target) {
@@ -1449,44 +1525,52 @@ _DASHBOARD_JS = r"""    // =====================================================
       st.scale = 1.0;
       st.tx = 0;
       st.ty = 0;
-      applyViewTransform(target);
+      applyViewTransform(target, false);
     }
 
     function initInteractivePanZoom() {
       Object.keys(viewContainers).forEach(target => {
-        const container = getTargetContainer(target);
-        if (!container) return;
+        const els = getTargetElements(target);
+        if (!els) return;
+        const { container } = els;
         container.setAttribute('data-zoom', '1');
-        let dragging = false;
-        let startX = 0;
-        let startY = 0;
+        if (container.__panZoomBound) return;
+        container.__panZoomBound = true;
 
         container.addEventListener('wheel', e => {
           e.preventDefault();
-          const factor = e.deltaY < 0 ? 1.12 : 0.89;
-          zoomView(target, factor);
+          zoomView(target, e.deltaY < 0 ? 1.12 : 0.89);
         }, { passive: false });
 
         container.addEventListener('mousedown', e => {
-          dragging = true;
-          startX = e.clientX;
-          startY = e.clientY;
+          activePanTarget = target;
+          panStartX = e.clientX;
+          panStartY = e.clientY;
         });
+      });
 
-        window.addEventListener('mousemove', e => {
-          if (!dragging) return;
-          const dx = e.clientX - startX;
-          const dy = e.clientY - startY;
-          startX = e.clientX;
-          startY = e.clientY;
-          viewTransforms[target].tx += dx;
-          viewTransforms[target].ty += dy;
-          applyViewTransform(target);
-        });
+      if (panListenersBound) return;
+      panListenersBound = true;
 
-        window.addEventListener('mouseup', () => {
-          dragging = false;
-        });
+      window.addEventListener('mousemove', e => {
+        if (!activePanTarget) return;
+        const st = viewTransforms[activePanTarget];
+        st.tx += e.clientX - panStartX;
+        st.ty += e.clientY - panStartY;
+        panStartX = e.clientX;
+        panStartY = e.clientY;
+        if (!panFramePending) {
+          const target = activePanTarget;
+          panFramePending = true;
+          requestAnimationFrame(() => {
+            panFramePending = false;
+            applyViewTransform(target, true);
+          });
+        }
+      });
+
+      window.addEventListener('mouseup', () => {
+        activePanTarget = null;
       });
     }
 
@@ -1506,15 +1590,18 @@ _DASHBOARD_JS = r"""    // =====================================================
       I: '#4F46E5'
     };
     const ATOM_BASE_RADIUS = { H: 4.2, C: 6.8 };
+    const DEFAULT_3D_STATE = { style: 'ballstick', zoom: 1.0, rotX: 0.35, rotY: 0.45 };
 
+    let draw3DConformer = null;
     let isSpinning3D = false;
     let isDragging3D = false;
     let spinTimer3D = null;
+    let last3DX = 0;
+    let last3DY = 0;
+    let drag3DFramePending = false;
+    let listeners3DBound = false;
     let state3D = {
-      style: 'ballstick',
-      zoom: 1.0,
-      rotX: 0.35,
-      rotY: 0.45,
+      ...DEFAULT_3D_STATE,
       atoms: [],
       bonds: [],
       cx: 0,
@@ -1523,7 +1610,12 @@ _DASHBOARD_JS = r"""    // =====================================================
     };
 
     function getElementColor(elem) {
+      // Guard against prototype keys (e.g. 'toString') from untrusted SDF element symbols.
       return Object.prototype.hasOwnProperty.call(ELEMENT_COLORS, elem) ? ELEMENT_COLORS[elem] : '#0D9488';
+    }
+
+    function getAtomBaseRadius(elem) {
+      return Object.prototype.hasOwnProperty.call(ATOM_BASE_RADIUS, elem) ? ATOM_BASE_RADIUS[elem] : 7.8;
     }
 
     function stopSpin3D() {
@@ -1611,6 +1703,81 @@ _DASHBOARD_JS = r"""    // =====================================================
       return sdf.includes('V3000') ? parseV3000Sdf(lines) : parseV2000Sdf(lines);
     }
 
+    function renderBondLine(x1, y1, x2, y2, color, width) {
+      return `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${color}" stroke-opacity="0.78" stroke-width="${width.toFixed(1)}" stroke-linecap="round"/>`;
+    }
+
+    function renderConformerSvg(svgEl) {
+      const vw = 360;
+      const vh = 256;
+      const cw = vw / 2;
+      const ch = vh / 2;
+      const baseScale = (Math.min(vw, vh) / 6.8) * state3D.zoom;
+
+      const cosY = Math.cos(state3D.rotY);
+      const sinY = Math.sin(state3D.rotY);
+      const cosX = Math.cos(state3D.rotX);
+      const sinX = Math.sin(state3D.rotX);
+
+      const proj = state3D.atoms.map(a => {
+        const x1 = a.dx * cosY + a.dz * sinY;
+        const z1 = -a.dx * sinY + a.dz * cosY;
+        const y2 = a.dy * cosX - z1 * sinX;
+        const z2 = a.dy * sinX + z1 * cosX;
+        return {
+          px: cw + x1 * baseScale,
+          py: ch - y2 * baseScale,
+          pz: z2,
+          elem: a.elem,
+          color: a.color,
+          baseRadius: a.baseRadius,
+          escapedElem: a.escapedElem
+        };
+      });
+
+      const parts = [];
+
+      if (state3D.style === 'surface') {
+        for (const a of proj) {
+          const surfR = (a.elem === 'H' ? 16 : 24) * state3D.zoom;
+          parts.push(`<circle cx="${a.px.toFixed(1)}" cy="${a.py.toFixed(1)}" r="${surfR.toFixed(1)}" fill="${a.color}" fill-opacity="0.16"/>`);
+        }
+      }
+
+      if (state3D.style !== 'sphere') {
+        const strokeW = (state3D.style === 'stick' ? 3.8 : 2.4) * Math.sqrt(state3D.zoom);
+        for (const b of state3D.bonds) {
+          const p1 = proj[b.a1];
+          const p2 = proj[b.a2];
+          if (!p1 || !p2) continue;
+          if (b.order === 2) {
+            const dx = p2.px - p1.px;
+            const dy = p2.py - p1.py;
+            const len = Math.hypot(dx, dy) || 1;
+            const ox = (-dy / len) * 2.2;
+            const oy = (dx / len) * 2.2;
+            const dblW = strokeW * 0.72;
+            parts.push(renderBondLine(p1.px + ox, p1.py + oy, p2.px + ox, p2.py + oy, p1.color, dblW));
+            parts.push(renderBondLine(p1.px - ox, p1.py - oy, p2.px - ox, p2.py - oy, p1.color, dblW));
+          } else {
+            parts.push(renderBondLine(p1.px, p1.py, p2.px, p2.py, p1.color, strokeW));
+          }
+        }
+      }
+
+      const radiusScale = state3D.style === 'stick' ? 0.55 : (state3D.style === 'sphere' ? 1.85 : 1.0);
+      proj.sort((a, b) => a.pz - b.pz);
+      for (const a of proj) {
+        const r = Math.max(2.2, a.baseRadius * radiusScale * state3D.zoom);
+        parts.push(`<circle cx="${a.px.toFixed(1)}" cy="${a.py.toFixed(1)}" r="${r.toFixed(1)}" fill="${a.color}" stroke="var(--bg-surface)" stroke-width="1.3"/>`);
+        if (a.elem !== 'C' && a.elem !== 'H' && state3D.style !== 'stick') {
+          parts.push(`<text x="${a.px.toFixed(1)}" y="${(a.py + 3.2).toFixed(1)}" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" text-anchor="middle">${a.escapedElem}</text>`);
+        }
+      }
+
+      svgEl.innerHTML = parts.join('');
+    }
+
     function init3DViewer() {
       stopSpin3D();
       const container = document.getElementById('mol-3d-viewer');
@@ -1629,10 +1796,20 @@ _DASHBOARD_JS = r"""    // =====================================================
       }
 
       let cx = 0, cy = 0, cz = 0;
-      state3D.atoms.forEach(a => { cx += a.x; cy += a.y; cz += a.z; });
+      for (const a of state3D.atoms) { cx += a.x; cy += a.y; cz += a.z; }
       state3D.cx = cx / state3D.atoms.length;
       state3D.cy = cy / state3D.atoms.length;
       state3D.cz = cz / state3D.atoms.length;
+
+      // Pre-center coordinates and cache invariant style attributes once per molecule load.
+      for (const a of state3D.atoms) {
+        a.dx = a.x - state3D.cx;
+        a.dy = a.y - state3D.cy;
+        a.dz = a.z - state3D.cz;
+        a.color = getElementColor(a.elem);
+        a.baseRadius = getAtomBaseRadius(a.elem);
+        a.escapedElem = escapeXml(a.elem);
+      }
 
       container.innerHTML = '';
       container.setAttribute('data-zoom', String(state3D.zoom));
@@ -1647,138 +1824,48 @@ _DASHBOARD_JS = r"""    // =====================================================
       svgEl.style.display = 'block';
       container.appendChild(svgEl);
 
-      draw3DConformer = function() {
-        const vw = 360;
-        const vh = 256;
-        const cw = vw / 2;
-        const ch = vh / 2;
-        const baseScale = (Math.min(vw, vh) / 6.8) * state3D.zoom;
-
-        const cosY = Math.cos(state3D.rotY);
-        const sinY = Math.sin(state3D.rotY);
-        const cosX = Math.cos(state3D.rotX);
-        const sinX = Math.sin(state3D.rotX);
-
-        const proj = state3D.atoms.map((a, idx) => {
-          const x = a.x - state3D.cx;
-          const y = a.y - state3D.cy;
-          const z = a.z - state3D.cz;
-          const x1 = x * cosY + z * sinY;
-          const z1 = -x * sinY + z * cosY;
-          const y2 = y * cosX - z1 * sinX;
-          const z2 = y * sinX + z1 * cosX;
-          return {
-            idx: idx,
-            px: cw + x1 * baseScale,
-            py: ch - y2 * baseScale,
-            pz: z2,
-            elem: a.elem
-          };
-        });
-
-        const parts = [];
-
-        if (state3D.style === 'surface') {
-          proj.forEach(a => {
-            const col = getElementColor(a.elem);
-            const surfR = (a.elem === 'H' ? 16 : 24) * state3D.zoom;
-            parts.push('<circle cx="' + a.px.toFixed(1) + '" cy="' + a.py.toFixed(1) + '" r="' + surfR.toFixed(1) + '" fill="' + col + '" fill-opacity="0.16"/>');
-          });
-        }
-
-        if (state3D.style !== 'sphere') {
-          const strokeW = (state3D.style === 'stick' ? 3.8 : 2.4) * Math.sqrt(state3D.zoom);
-          state3D.bonds.forEach(b => {
-            const p1 = proj[b.a1];
-            const p2 = proj[b.a2];
-            if (!p1 || !p2) return;
-            const col = getElementColor(p1.elem);
-            if (b.order === 2) {
-              const dx = p2.px - p1.px;
-              const dy = p2.py - p1.py;
-              const len = Math.hypot(dx, dy) || 1;
-              const ox = (-dy / len) * 2.2;
-              const oy = (dx / len) * 2.2;
-              parts.push('<line x1="' + (p1.px + ox).toFixed(1) + '" y1="' + (p1.py + oy).toFixed(1) + '" x2="' + (p2.px + ox).toFixed(1) + '" y2="' + (p2.py + oy).toFixed(1) + '" stroke="' + col + '" stroke-opacity="0.78" stroke-width="' + (strokeW * 0.72).toFixed(1) + '" stroke-linecap="round"/>');
-              parts.push('<line x1="' + (p1.px - ox).toFixed(1) + '" y1="' + (p1.py - oy).toFixed(1) + '" x2="' + (p2.px - ox).toFixed(1) + '" y2="' + (p2.py - oy).toFixed(1) + '" stroke="' + col + '" stroke-opacity="0.78" stroke-width="' + (strokeW * 0.72).toFixed(1) + '" stroke-linecap="round"/>');
-            } else {
-              parts.push('<line x1="' + p1.px.toFixed(1) + '" y1="' + p1.py.toFixed(1) + '" x2="' + p2.px.toFixed(1) + '" y2="' + p2.py.toFixed(1) + '" stroke="' + col + '" stroke-opacity="0.78" stroke-width="' + strokeW.toFixed(1) + '" stroke-linecap="round"/>');
-            }
-          });
-        }
-
-        const sortedAtoms = proj.slice().sort((a, b) => a.pz - b.pz);
-        sortedAtoms.forEach(a => {
-          let baseR = Object.prototype.hasOwnProperty.call(ATOM_BASE_RADIUS, a.elem) ? ATOM_BASE_RADIUS[a.elem] : 7.8;
-          if (state3D.style === 'stick') {
-            baseR *= 0.55;
-          } else if (state3D.style === 'sphere') {
-            baseR *= 1.85;
-          }
-          const r = Math.max(2.2, baseR * state3D.zoom);
-          const col = getElementColor(a.elem);
-          parts.push('<circle cx="' + a.px.toFixed(1) + '" cy="' + a.py.toFixed(1) + '" r="' + r.toFixed(1) + '" fill="' + col + '" stroke="var(--bg-surface)" stroke-width="1.3"/>');
-          if (a.elem !== 'C' && a.elem !== 'H' && state3D.style !== 'stick') {
-            parts.push('<text x="' + a.px.toFixed(1) + '" y="' + (a.py + 3.2).toFixed(1) + '" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" text-anchor="middle">' + escapeXml(a.elem) + '</text>');
-          }
-        });
-
-        svgEl.innerHTML = parts.join('');
-      };
+      draw3DConformer = () => renderConformerSvg(svgEl);
 
       isDragging3D = false;
-      let lastX = 0;
-      let lastY = 0;
-      let dragFramePending = false;
-
       svgEl.addEventListener('mousedown', e => {
         isDragging3D = true;
-        lastX = e.clientX;
-        lastY = e.clientY;
+        last3DX = e.clientX;
+        last3DY = e.clientY;
       });
-
-      window.addEventListener('mouseup', () => {
-        isDragging3D = false;
-      });
-
-      window.addEventListener('mousemove', e => {
-        if (!isDragging3D) return;
-        const dx = e.clientX - lastX;
-        const dy = e.clientY - lastY;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        state3D.rotY += dx * 0.014;
-        state3D.rotX += dy * 0.014;
-        if (!dragFramePending) {
-          dragFramePending = true;
-          requestAnimationFrame(() => {
-            dragFramePending = false;
-            if (typeof draw3DConformer === 'function') draw3DConformer();
-          });
-        }
-      });
-
       svgEl.addEventListener('wheel', e => {
         e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.15 : 0.87;
-        zoom3D(factor);
+        zoom3D(e.deltaY < 0 ? 1.15 : 0.87);
       }, { passive: false });
+
+      if (!listeners3DBound) {
+        listeners3DBound = true;
+        window.addEventListener('mouseup', () => { isDragging3D = false; });
+        window.addEventListener('mousemove', e => {
+          if (!isDragging3D) return;
+          state3D.rotY += (e.clientX - last3DX) * 0.014;
+          state3D.rotX += (e.clientY - last3DY) * 0.014;
+          last3DX = e.clientX;
+          last3DY = e.clientY;
+          if (!drag3DFramePending) {
+            drag3DFramePending = true;
+            requestAnimationFrame(() => {
+              drag3DFramePending = false;
+              draw3DConformer();
+            });
+          }
+        });
+      }
 
       updateStyleButtonHighlight(state3D.style);
       draw3DConformer();
     }
 
     function updateStyleButtonHighlight(activeStyle) {
-      const styleBtns = document.querySelectorAll('[data-style-btn]');
-      styleBtns.forEach(btn => {
-        const isMatch = btn.getAttribute('data-style-btn') === activeStyle;
-        btn.classList.toggle('active', isMatch);
-        btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
-      });
+      syncToggleButtonGroup('[data-style-btn]', 'data-style-btn', activeStyle);
     }
 
     function setViewerStyle(styleType) {
-      state3D.style = styleType || 'ballstick';
+      state3D.style = styleType || DEFAULT_3D_STATE.style;
       const container = document.getElementById('mol-3d-viewer');
       if (container) container.setAttribute('data-style', state3D.style);
       updateStyleButtonHighlight(state3D.style);
@@ -1788,7 +1875,7 @@ _DASHBOARD_JS = r"""    // =====================================================
     }
 
     function zoom3D(factor) {
-      state3D.zoom = Math.min(3.5, Math.max(0.45, +(state3D.zoom * factor).toFixed(3)));
+      state3D.zoom = clampZoom(state3D.zoom, factor, 0.45, 3.5);
       const container = document.getElementById('mol-3d-viewer');
       if (container) container.setAttribute('data-zoom', String(state3D.zoom));
       if (typeof draw3DConformer === 'function') {
@@ -1818,24 +1905,17 @@ _DASHBOARD_JS = r"""    // =====================================================
     function reset3DView() {
       isSpinning3D = false;
       stopSpin3D();
-      state3D.zoom = 1.0;
-      state3D.rotX = 0.35;
-      state3D.rotY = 0.45;
-      state3D.style = 'ballstick';
+      state3D.zoom = DEFAULT_3D_STATE.zoom;
+      state3D.rotX = DEFAULT_3D_STATE.rotX;
+      state3D.rotY = DEFAULT_3D_STATE.rotY;
       const btn = document.getElementById('spin-toggle-btn');
       if (btn) {
         btn.textContent = 'Auto-Spin';
         btn.classList.remove('active');
       }
       const container = document.getElementById('mol-3d-viewer');
-      if (container) {
-        container.setAttribute('data-zoom', '1');
-        container.setAttribute('data-style', 'ballstick');
-      }
-      updateStyleButtonHighlight('ballstick');
-      if (typeof draw3DConformer === 'function') {
-        draw3DConformer();
-      }
+      if (container) container.setAttribute('data-zoom', '1');
+      setViewerStyle(DEFAULT_3D_STATE.style);
     }
 
     // =========================================================================
@@ -1844,29 +1924,38 @@ _DASHBOARD_JS = r"""    // =====================================================
     let highlightFGActive = true;
     function toggleFunctionalGroupHighlights() {
       const btn = document.getElementById('toggle-fg-btn');
-      const circles = document.querySelectorAll('#chem-svg-container circle');
-      const fills = document.querySelectorAll('#chem-svg-container .chem-ring-fill');
+      const targets = document.querySelectorAll('#chem-svg-container circle, #chem-svg-container .chem-ring-fill');
       highlightFGActive = !highlightFGActive;
       if (btn) {
         btn.textContent = highlightFGActive ? 'Hide Highlights' : 'Show Highlights';
       }
-      circles.forEach(c => {
-        c.style.opacity = highlightFGActive ? '1' : '0';
-        c.style.transition = 'opacity 0.2s ease';
+      const targetOpacity = highlightFGActive ? '1' : '0';
+      targets.forEach(el => {
+        el.style.opacity = targetOpacity;
+        el.style.transition = 'opacity 0.2s ease';
       });
-      fills.forEach(f => {
-        f.style.opacity = highlightFGActive ? '1' : '0';
-        f.style.transition = 'opacity 0.2s ease';
-      });
+    }
+
+    let activityRowCache = null;
+
+    function getActivityFilterRows() {
+      if (activityRowCache) return activityRowCache;
+      const rows = Array.from(
+        document.querySelectorAll('#activity-table tbody tr'),
+        el => ({ el, text: (el.textContent || '').toLowerCase() })
+      );
+      if (rows.length > 0) activityRowCache = rows;
+      return rows;
     }
 
     function filterActivityTable() {
       const query = (document.getElementById('activity-table-search')?.value || '').toLowerCase();
-      const rows = document.querySelectorAll('#activity-table tbody tr');
-      rows.forEach(r => {
-        const text = r.textContent.toLowerCase();
-        r.style.display = text.includes(query) ? '' : 'none';
-      });
+      for (const row of getActivityFilterRows()) {
+        const nextDisplay = row.text.includes(query) ? '' : 'none';
+        if (row.el.style.display !== nextDisplay) {
+          row.el.style.display = nextDisplay;
+        }
+      }
     }
 
     function resetActivityFilter() {
@@ -1910,15 +1999,17 @@ _DASHBOARD_JS = r"""    // =====================================================
 
       const { cards, heatRows } = getAnalogFilterItems();
       let visible = 0;
-      cards.forEach(item => {
+      for (const item of cards) {
         const match = matchesAnalogFilter(item, simMin, mwtMax);
-        item.el.style.display = match ? '' : 'none';
+        const nextDisplay = match ? '' : 'none';
+        if (item.el.style.display !== nextDisplay) item.el.style.display = nextDisplay;
         if (match) visible++;
-      });
+      }
 
-      heatRows.forEach(item => {
-        item.el.style.display = matchesAnalogFilter(item, simMin, mwtMax) ? '' : 'none';
-      });
+      for (const item of heatRows) {
+        const nextDisplay = matchesAnalogFilter(item, simMin, mwtMax) ? '' : 'none';
+        if (item.el.style.display !== nextDisplay) item.el.style.display = nextDisplay;
+      }
 
       const counter = document.getElementById('visible-analog-count');
       if (counter) counter.textContent = visible;
@@ -1935,6 +2026,8 @@ _DASHBOARD_JS = r"""    // =====================================================
     // =========================================================================
     // 5. Interactive Relationship Node Map Engine (Zoom, Drag, Force Sim)
     // =========================================================================
+    let renderPhysicsNetwork = null;
+    let stepPhysicsLoop = null;
     let physicsRunning = true;
     let physicsAnimId = null;
     let nodes = [];
@@ -1945,6 +2038,9 @@ _DASHBOARD_JS = r"""    // =====================================================
     let networkWidth = 680;
     let networkHeight = 310;
     let settledFrames = 0;
+    let networkViewportEl = null;
+    let networkViewportRect = null;
+    let physicsWindowListenersBound = false;
 
     function ensurePhysicsRunning() {
       settledFrames = 0;
@@ -1965,53 +2061,30 @@ _DASHBOARD_JS = r"""    // =====================================================
       return null;
     }
 
-    function initPhysicsNetwork() {
-      const viewport = document.getElementById('physics-viewport');
-      if (!viewport) return;
+    function getAnalogStyle(sim) {
+      // Thresholds mirror _similarity_tier_color() in scripts/visualize_similarity.py.
+      if (sim >= 90) return { color: '#059669', edgeRgba: 'rgba(5, 150, 105, 0.48)' };
+      if (sim >= 85) return { color: '#0D9488', edgeRgba: 'rgba(13, 148, 136, 0.48)' };
+      return { color: '#D97706', edgeRgba: 'rgba(217, 119, 6, 0.45)' };
+    }
 
-      const tooltip = document.getElementById('physics-tooltip');
-      let viewportRect = null;
-
-      function refreshViewportRect() {
-        viewportRect = viewport.getBoundingClientRect();
-      }
-
-      function measureViewport() {
-        refreshViewportRect();
-        networkWidth = (viewportRect && viewportRect.width > 100) ? viewportRect.width : 680;
-        networkHeight = (viewportRect && viewportRect.height > 100) ? viewportRect.height : 310;
-        viewport.setAttribute('viewBox', '0 0 ' + networkWidth + ' ' + networkHeight);
-      }
-      measureViewport();
-      viewport.setAttribute('data-zoom', String(networkZoom));
-      window.addEventListener('resize', measureViewport);
-      window.addEventListener('scroll', refreshViewportRect, { passive: true });
-
-      let rawData = {};
-      try {
-        rawData = JSON.parse(document.getElementById('dashboard-data')?.textContent || '{}');
-      } catch (e) {}
-
+    function buildNetworkGraph(rawData, cx, cy) {
       const mol = rawData.molecule || {};
       const analogs = Array.isArray(rawData.similarities) ? rawData.similarities : [];
       const centerId = mol.molecule_chembl_id || (analogs.length > 0 ? analogs[0].molecule_chembl_id : '');
       const centerName = mol.pref_name || (analogs.length > 0 ? (analogs[0].pref_name || centerId) : 'Query Compound');
 
-      nodes = [];
-      links = [];
-
       if (!centerId && analogs.length === 0) {
-        viewport.innerHTML = '<text x="' + (networkWidth / 2) + '" y="' + (networkHeight / 2) + '" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary)">No structural similarity network available</text>';
-        return;
+        return { nodes: [], links: [] };
       }
 
-      const cx = networkWidth / 2;
-      const cy = networkHeight / 2;
-
-      nodes.push({
+      const centerNode = {
         id: centerId,
+        escapedId: escapeXml(centerId),
         name: centerName,
         isCenter: true,
+        fw: '600',
+        fs: '11',
         x: cx,
         y: cy,
         vx: 0,
@@ -2019,30 +2092,25 @@ _DASHBOARD_JS = r"""    // =====================================================
         radius: 18,
         color: '#4F46E5',
         edgeRgba: 'rgba(79, 70, 229, 0.45)',
-        details: centerId + ' (' + centerName + ') - Query Compound'
-      });
+        details: `${centerId} (${centerName}) - Query Compound`
+      };
+      const graphNodes = [centerNode];
+      const graphLinks = [];
 
       const finalAnalogs = analogs.filter(a => a && a.molecule_chembl_id && a.molecule_chembl_id !== centerId);
-
       finalAnalogs.forEach((an, i) => {
         const sim = parseFloat(an.similarity || 85.0);
         const angle = (i / finalAnalogs.length) * 2 * Math.PI;
         const dist = 82 + (100 - sim) * 2.8;
-
-        let color = '#D97706';
-        let edgeRgba = 'rgba(217, 119, 6, 0.45)';
-        if (sim >= 90) {
-          color = '#059669';
-          edgeRgba = 'rgba(5, 150, 105, 0.48)';
-        } else if (sim >= 85) {
-          color = '#0D9488';
-          edgeRgba = 'rgba(13, 148, 136, 0.48)';
-        }
-
+        const { color, edgeRgba } = getAnalogStyle(sim);
+        const displayName = an.pref_name || an.molecule_chembl_id;
         const nodeObj = {
           id: an.molecule_chembl_id,
-          name: an.pref_name || an.molecule_chembl_id,
+          escapedId: escapeXml(an.molecule_chembl_id),
+          name: displayName,
           isCenter: false,
+          fw: '500',
+          fs: '10',
           x: cx + dist * Math.cos(angle),
           y: cy + dist * Math.sin(angle),
           initAngle: angle,
@@ -2051,180 +2119,223 @@ _DASHBOARD_JS = r"""    // =====================================================
           vy: (Math.random() - 0.5) * 1.2,
           radius: 13,
           similarity: sim,
-          color: color,
-          edgeRgba: edgeRgba,
-          details: (an.pref_name || an.molecule_chembl_id) + ' (' + an.molecule_chembl_id + ') - ' + sim.toFixed(1) + '% Tanimoto similarity'
+          color,
+          edgeRgba,
+          details: `${displayName} (${an.molecule_chembl_id}) - ${sim.toFixed(1)}% Tanimoto similarity`
         };
-        nodes.push(nodeObj);
-        links.push({
-          source: nodes[0],
+        graphNodes.push(nodeObj);
+        graphLinks.push({
+          source: centerNode,
           target: nodeObj,
           targetDist: dist,
-          strength: 0.04 * (sim / 100)
+          strength: 0.04 * (sim / 100),
+          strokeWidth: Math.max(1.5, (sim || 75) / 34).toFixed(1)
         });
       });
 
-      function clientToGraphCoords(clientX, clientY) {
-        if (!viewportRect) refreshViewportRect();
-        const rawX = clientX - viewportRect.left;
-        const rawY = clientY - viewportRect.top;
-        const halfW = networkWidth / 2;
-        const halfH = networkHeight / 2;
-        return {
-          x: (rawX - halfW) / networkZoom + halfW,
-          y: (rawY - halfH) / networkZoom + halfH,
-          rawX: rawX,
-          rawY: rawY
-        };
+      return { nodes: graphNodes, links: graphLinks };
+    }
+
+    function applyRepulsionForces() {
+      for (let i = 0; i < nodes.length; i++) {
+        const n1 = nodes[i];
+        for (let j = i + 1; j < nodes.length; j++) {
+          const n2 = nodes[j];
+          const dx = n2.x - n1.x;
+          const dy = n2.y - n1.y;
+          const minDist = n1.radius + n2.radius + 42;
+          const distSq = dx * dx + dy * dy;
+          if (distSq >= minDist * minDist) continue;
+          const dist = Math.sqrt(distSq) || 1;
+          const force = ((minDist - dist) / dist) * 0.45;
+          n1.vx -= dx * force;
+          n1.vy -= dy * force;
+          n2.vx += dx * force;
+          n2.vy += dy * force;
+        }
+      }
+    }
+
+    function applySpringForces() {
+      for (const l of links) {
+        const dx = l.target.x - l.source.x;
+        const dy = l.target.y - l.source.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const force = (dist - l.targetDist) * l.strength;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+
+        if (!l.source.isCenter || draggedNode !== l.source) {
+          l.source.vx += fx * 0.35;
+          l.source.vy += fy * 0.35;
+        }
+        if (draggedNode !== l.target) {
+          l.target.vx -= fx;
+          l.target.vy -= fy;
+        }
+      }
+    }
+
+    function integrateNodePositions(halfW, halfH) {
+      let maxSpeedSq = 0;
+      for (const n of nodes) {
+        if (n === draggedNode) {
+          n.x = mousePos.x;
+          n.y = mousePos.y;
+          n.vx = 0;
+          n.vy = 0;
+          continue;
+        }
+
+        n.vx = (n.vx + (halfW - n.x) * 0.0025) * 0.87;
+        n.vy = (n.vy + (halfH - n.y) * 0.0025) * 0.87;
+        n.x += n.vx;
+        n.y += n.vy;
+
+        const pad = n.radius + 18;
+        if (n.x < pad) { n.x = pad; n.vx *= -0.5; }
+        if (n.x > networkWidth - pad) { n.x = networkWidth - pad; n.vx *= -0.5; }
+        if (n.y < pad) { n.y = pad; n.vy *= -0.5; }
+        if (n.y > networkHeight - pad) { n.y = networkHeight - pad; n.vy *= -0.5; }
+
+        const speedSq = n.vx * n.vx + n.vy * n.vy;
+        if (speedSq > maxSpeedSq) maxSpeedSq = speedSq;
+      }
+      return maxSpeedSq;
+    }
+
+    function refreshNetworkViewportRect() {
+      if (networkViewportEl) {
+        networkViewportRect = networkViewportEl.getBoundingClientRect();
+      }
+    }
+
+    function measureNetworkViewport() {
+      if (!networkViewportEl) return;
+      refreshNetworkViewportRect();
+      networkWidth = (networkViewportRect && networkViewportRect.width > 100) ? networkViewportRect.width : 680;
+      networkHeight = (networkViewportRect && networkViewportRect.height > 100) ? networkViewportRect.height : 310;
+      networkViewportEl.setAttribute('viewBox', `0 0 ${networkWidth} ${networkHeight}`);
+    }
+
+    function clientToGraphCoords(clientX, clientY) {
+      if (!networkViewportRect) refreshNetworkViewportRect();
+      const rawX = clientX - networkViewportRect.left;
+      const rawY = clientY - networkViewportRect.top;
+      const halfW = networkWidth / 2;
+      const halfH = networkHeight / 2;
+      return {
+        x: (rawX - halfW) / networkZoom + halfW,
+        y: (rawY - halfH) / networkZoom + halfH,
+        rawX,
+        rawY
+      };
+    }
+
+    function renderNetworkSvg(viewport) {
+      const halfW = networkWidth / 2;
+      const halfH = networkHeight / 2;
+      const transformAttr = `translate(${halfW.toFixed(1)},${halfH.toFixed(1)}) scale(${networkZoom.toFixed(3)}) translate(${(-halfW).toFixed(1)},${(-halfH).toFixed(1)})`;
+      const parts = [`<g id="physics-graph-group" transform="${transformAttr}">`];
+      for (const l of links) {
+        parts.push(`<line x1="${l.source.x.toFixed(1)}" y1="${l.source.y.toFixed(1)}" x2="${l.target.x.toFixed(1)}" y2="${l.target.y.toFixed(1)}" stroke="${l.target.edgeRgba}" stroke-width="${l.strokeWidth}"/>`);
+      }
+      for (const n of nodes) {
+        parts.push(`<circle cx="${n.x.toFixed(1)}" cy="${n.y.toFixed(1)}" r="${n.radius}" fill="${n.color}" stroke="var(--bg-surface)" stroke-width="2"/>`);
+        parts.push(`<text x="${n.x.toFixed(1)}" y="${(n.y + n.radius + 13).toFixed(1)}" fill="var(--text-primary)" font-family="IBM Plex Mono, monospace" font-size="${n.fs}" font-weight="${n.fw}" text-anchor="middle">${n.escapedId}</text>`);
+      }
+      parts.push('</g>');
+      viewport.innerHTML = parts.join('');
+    }
+
+    function stepPhysics() {
+      if (!physicsRunning) {
+        physicsAnimId = null;
+        return;
       }
 
-      viewport.addEventListener('mouseenter', refreshViewportRect);
+      applyRepulsionForces();
+      applySpringForces();
+      const maxSpeedSq = integrateNodePositions(networkWidth / 2, networkHeight / 2);
 
-      viewport.addEventListener('wheel', e => {
-        e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.15 : 0.87;
-        zoomNetwork(factor);
-      }, { passive: false });
+      renderPhysicsNetwork();
 
-      viewport.addEventListener('mousedown', e => {
-        refreshViewportRect();
-        const pt = clientToGraphCoords(e.clientX, e.clientY);
-        mousePos.x = pt.x;
-        mousePos.y = pt.y;
-        draggedNode = findNodeAt(mousePos.x, mousePos.y);
-        if (draggedNode) {
-          ensurePhysicsRunning();
-        }
-      });
-
-      viewport.addEventListener('mousemove', e => {
-        const pt = clientToGraphCoords(e.clientX, e.clientY);
-        mousePos.x = pt.x;
-        mousePos.y = pt.y;
-
-        const hovered = findNodeAt(mousePos.x, mousePos.y);
-        if (hovered && tooltip) {
-          tooltip.style.left = Math.min(networkWidth - 220, Math.max(8, pt.rawX + 12)) + 'px';
-          tooltip.style.top = Math.max(8, pt.rawY - 28) + 'px';
-          tooltip.textContent = hovered.details;
-          tooltip.classList.remove('hidden');
-        } else if (tooltip) {
-          tooltip.classList.add('hidden');
-        }
-      });
-
-      window.addEventListener('mouseup', () => {
-        draggedNode = null;
-      });
-
-      renderPhysicsNetwork = function() {
-        const halfW = networkWidth / 2;
-        const halfH = networkHeight / 2;
-        const transformAttr = 'translate(' + halfW.toFixed(1) + ',' + halfH.toFixed(1) + ') scale(' + networkZoom.toFixed(3) + ') translate(' + (-halfW).toFixed(1) + ',' + (-halfH).toFixed(1) + ')';
-        const parts = ['<g id="physics-graph-group" transform="' + transformAttr + '">'];
-        for (const l of links) {
-          const sw = Math.max(1.5, (l.target.similarity || 75) / 34).toFixed(1);
-          parts.push('<line x1="' + l.source.x.toFixed(1) + '" y1="' + l.source.y.toFixed(1) + '" x2="' + l.target.x.toFixed(1) + '" y2="' + l.target.y.toFixed(1) + '" stroke="' + l.target.edgeRgba + '" stroke-width="' + sw + '"/>');
-        }
-        for (const n of nodes) {
-          const fw = n.isCenter ? '600' : '500';
-          const fs = n.isCenter ? '11' : '10';
-          parts.push('<circle cx="' + n.x.toFixed(1) + '" cy="' + n.y.toFixed(1) + '" r="' + n.radius + '" fill="' + n.color + '" stroke="var(--bg-surface)" stroke-width="2"/>');
-          parts.push('<text x="' + n.x.toFixed(1) + '" y="' + (n.y + n.radius + 13).toFixed(1) + '" fill="var(--text-primary)" font-family="IBM Plex Mono, monospace" font-size="' + fs + '" font-weight="' + fw + '" text-anchor="middle">' + escapeXml(n.id) + '</text>');
-        }
-        parts.push('</g>');
-        viewport.innerHTML = parts.join('');
-      };
-
-      function stepPhysics() {
-        if (!physicsRunning) {
+      // Auto-sleep once settled to avoid idle 60 FPS CPU/battery burn; wakes on user interaction.
+      if (!draggedNode && maxSpeedSq < 0.0025) {
+        settledFrames++;
+        if (settledFrames >= 20) {
           physicsAnimId = null;
           return;
         }
+      } else {
+        settledFrames = 0;
+      }
+      physicsAnimId = requestAnimationFrame(stepPhysics);
+    }
 
-        const halfW = networkWidth / 2;
-        const halfH = networkHeight / 2;
+    function initPhysicsNetwork() {
+      const viewport = document.getElementById('physics-viewport');
+      if (!viewport) return;
 
-        for (let i = 0; i < nodes.length; i++) {
-          for (let j = i + 1; j < nodes.length; j++) {
-            const n1 = nodes[i];
-            const n2 = nodes[j];
-            const dx = n2.x - n1.x;
-            const dy = n2.y - n1.y;
-            const minDist = n1.radius + n2.radius + 42;
-            const distSq = dx * dx + dy * dy;
-            if (distSq < minDist * minDist) {
-              const dist = Math.sqrt(distSq) || 1;
-              const force = (minDist - dist) / dist * 0.45;
-              n1.vx -= dx * force;
-              n1.vy -= dy * force;
-              n2.vx += dx * force;
-              n2.vy += dy * force;
-            }
-          }
-        }
+      networkViewportEl = viewport;
+      const tooltip = document.getElementById('physics-tooltip');
+      measureNetworkViewport();
+      viewport.setAttribute('data-zoom', String(networkZoom));
 
-        for (const l of links) {
-          const dx = l.target.x - l.source.x;
-          const dy = l.target.y - l.source.y;
-          const dist = Math.hypot(dx, dy) || 1;
-          const displacement = dist - l.targetDist;
-          const force = displacement * l.strength;
-          const fx = (dx / dist) * force;
-          const fy = (dy / dist) * force;
-
-          if (!l.source.isCenter || draggedNode !== l.source) {
-            l.source.vx += fx * 0.35;
-            l.source.vy += fy * 0.35;
-          }
-          if (draggedNode !== l.target) {
-            l.target.vx -= fx;
-            l.target.vy -= fy;
-          }
-        }
-
-        let maxSpeedSq = 0;
-        for (const n of nodes) {
-          if (n === draggedNode) {
-            n.x = mousePos.x;
-            n.y = mousePos.y;
-            n.vx = 0;
-            n.vy = 0;
-            continue;
-          }
-
-          n.vx += (halfW - n.x) * 0.0025;
-          n.vy += (halfH - n.y) * 0.0025;
-          n.vx *= 0.87;
-          n.vy *= 0.87;
-          n.x += n.vx;
-          n.y += n.vy;
-
-          const pad = n.radius + 18;
-          if (n.x < pad) { n.x = pad; n.vx *= -0.5; }
-          if (n.x > networkWidth - pad) { n.x = networkWidth - pad; n.vx *= -0.5; }
-          if (n.y < pad) { n.y = pad; n.vy *= -0.5; }
-          if (n.y > networkHeight - pad) { n.y = networkHeight - pad; n.vy *= -0.5; }
-
-          const speedSq = n.vx * n.vx + n.vy * n.vy;
-          if (speedSq > maxSpeedSq) maxSpeedSq = speedSq;
-        }
-
-        renderPhysicsNetwork();
-
-        // Auto-sleep once settled to avoid idle 60 FPS CPU/battery burn; wakes on user interaction.
-        if (!draggedNode && maxSpeedSq < 0.0025) {
-          settledFrames++;
-          if (settledFrames >= 20) {
-            physicsAnimId = null;
-            return;
-          }
-        } else {
-          settledFrames = 0;
-        }
-        physicsAnimId = requestAnimationFrame(stepPhysics);
+      if (!physicsWindowListenersBound) {
+        physicsWindowListenersBound = true;
+        window.addEventListener('resize', measureNetworkViewport);
+        // Invalidate cached rect lazily on scroll instead of forcing layout every scroll tick.
+        window.addEventListener('scroll', () => { networkViewportRect = null; }, { passive: true });
+        window.addEventListener('mouseup', () => { draggedNode = null; });
       }
 
+      let rawData = {};
+      try {
+        rawData = JSON.parse(document.getElementById('dashboard-data')?.textContent || '{}');
+      } catch (e) {}
+
+      const graph = buildNetworkGraph(rawData, networkWidth / 2, networkHeight / 2);
+      nodes = graph.nodes;
+      links = graph.links;
+
+      if (nodes.length === 0) {
+        viewport.innerHTML = `<text x="${networkWidth / 2}" y="${networkHeight / 2}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary)">No structural similarity network available</text>`;
+        return;
+      }
+
+      if (!viewport.__physicsBound) {
+        viewport.__physicsBound = true;
+        viewport.addEventListener('mouseenter', refreshNetworkViewportRect);
+        viewport.addEventListener('wheel', e => {
+          e.preventDefault();
+          zoomNetwork(e.deltaY < 0 ? 1.15 : 0.87);
+        }, { passive: false });
+        viewport.addEventListener('mousedown', e => {
+          refreshNetworkViewportRect();
+          const pt = clientToGraphCoords(e.clientX, e.clientY);
+          mousePos.x = pt.x;
+          mousePos.y = pt.y;
+          draggedNode = findNodeAt(mousePos.x, mousePos.y);
+          if (draggedNode) ensurePhysicsRunning();
+        });
+        viewport.addEventListener('mousemove', e => {
+          const pt = clientToGraphCoords(e.clientX, e.clientY);
+          mousePos.x = pt.x;
+          mousePos.y = pt.y;
+          const hovered = findNodeAt(mousePos.x, mousePos.y);
+          if (hovered && tooltip) {
+            tooltip.style.left = Math.min(networkWidth - 220, Math.max(8, pt.rawX + 12)) + 'px';
+            tooltip.style.top = Math.max(8, pt.rawY - 28) + 'px';
+            tooltip.textContent = hovered.details;
+            tooltip.classList.remove('hidden');
+          } else if (tooltip) {
+            tooltip.classList.add('hidden');
+          }
+        });
+      }
+
+      renderPhysicsNetwork = () => renderNetworkSvg(viewport);
       stepPhysicsLoop = stepPhysics;
       settledFrames = 0;
       renderPhysicsNetwork();
@@ -2233,7 +2344,7 @@ _DASHBOARD_JS = r"""    // =====================================================
     }
 
     function zoomNetwork(factor) {
-      networkZoom = Math.min(3.5, Math.max(0.45, +(networkZoom * factor).toFixed(3)));
+      networkZoom = clampZoom(networkZoom, factor, 0.45, 3.5);
       const viewport = document.getElementById('physics-viewport');
       if (viewport) viewport.setAttribute('data-zoom', String(networkZoom));
       if (typeof renderPhysicsNetwork === 'function') {
@@ -2277,16 +2388,14 @@ _DASHBOARD_JS = r"""    // =====================================================
         if (idx === 0 || n.isCenter) {
           n.x = cx;
           n.y = cy;
-          n.vx = 0;
-          n.vy = 0;
         } else {
           const angle = n.initAngle ?? ((idx / Math.max(1, nodes.length - 1)) * 2 * Math.PI);
           const dist = n.initDist ?? 110;
           n.x = cx + dist * Math.cos(angle);
           n.y = cy + dist * Math.sin(angle);
-          n.vx = 0;
-          n.vy = 0;
         }
+        n.vx = 0;
+        n.vy = 0;
       });
       ensurePhysicsRunning();
       if (typeof renderPhysicsNetwork === 'function') {

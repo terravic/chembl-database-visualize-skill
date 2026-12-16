@@ -17,12 +17,57 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import datetime
 import json
 import math
 import os
 import sys
+import time
 from typing import Any
+
+CHEMBL_RELEASE = "ChEMBL_34"
+SKILL_VERSION = "2.0.0"
+
+# Semantic 5-color data visualization palette (shared across Python renderers)
+COLOR_TEAL = "#0D9488"
+COLOR_AMBER = "#D97706"
+COLOR_INDIGO = "#4F46E5"
+COLOR_EMERALD = "#059669"
+COLOR_ROSE = "#E11D48"
+
+UNIT_CONVERSION_TO_NM: dict[str, float] = {
+    "nM": 1.0,
+    "uM": 1e3,
+    "\u00b5M": 1e3,  # micro sign
+    "\u03bcM": 1e3,  # Greek small letter mu
+    "mM": 1e6,
+    "M": 1e9,
+    "pM": 1e-3,
+    "fM": 1e-6,
+}
+
+
+class RateLimiter:
+  """Enforce a minimum monotonic interval between consecutive operations."""
+
+  def __init__(
+      self,
+      min_interval: float,
+      sleep_fn: Callable[[float], None] = time.sleep,
+  ) -> None:
+    self._min_interval = min_interval
+    self._sleep_fn = sleep_fn
+    self._last_call: float | None = None
+
+  def wait(self) -> None:
+    if self._min_interval <= 0.0:
+      return
+    if self._last_call is not None:
+      remaining = self._min_interval - (time.monotonic() - self._last_call)
+      if remaining > 0.0:
+        self._sleep_fn(remaining)
+    self._last_call = time.monotonic()
 
 
 def configure_stdio() -> None:
@@ -136,6 +181,36 @@ def load_text_file_cli(
     parser.error(f"{flag} file not found: {path!r}")
 
 
+def normalize_value_to_nm(raw_val: Any, raw_units: str | None) -> float | None:
+  """Convert a finite molar concentration value to nM (case-sensitive units)."""
+  factor = UNIT_CONVERSION_TO_NM.get((raw_units or "").strip())
+  if factor is None:
+    return None
+  val_float = parse_finite_float(raw_val)
+  if val_float is None:
+    return None
+  norm_nm = val_float * factor
+  return round(norm_nm, 4) if math.isfinite(norm_nm) else None
+
+
+def parse_clinical_phase(raw_phase: Any) -> int:
+  """Parse ChEMBL max_phase (e.g. 4 or '4.0') into an integer stage index."""
+  parsed = parse_finite_float(raw_phase)
+  return int(parsed) if parsed is not None else 0
+
+
+def format_phase_label(raw_phase: Any, default: str = "Preclinical") -> str:
+  """Format ChEMBL phase value (numeric or string like '4.0') for display."""
+  if raw_phase is None:
+    return default
+  phase_f = parse_finite_float(raw_phase)
+  if phase_f is not None:
+    phase_num = int(phase_f) if phase_f.is_integer() else phase_f
+    return f"Phase {phase_num}"
+  # Reject bool/NaN/Inf (which failed parse_finite_float above) back to default.
+  return default if isinstance(raw_phase, (bool, int, float)) else f"Phase {raw_phase}"
+
+
 def write_text_file(path: str, content: str) -> None:
   """Write UTF-8 text to path, creating parent directories if needed."""
   out_dir = os.path.dirname(path)
@@ -143,6 +218,26 @@ def write_text_file(path: str, content: str) -> None:
     os.makedirs(out_dir, exist_ok=True)
   with open(path, "w", encoding="utf-8") as f:
     f.write(content)
+
+
+def write_json_file(path: str, payload: Any, *, trailing_newline: bool = False) -> None:
+  """Write indented UTF-8 JSON to path, creating parent directories if needed."""
+  out_dir = os.path.dirname(path)
+  if out_dir:
+    os.makedirs(out_dir, exist_ok=True)
+  with open(path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2)
+    if trailing_newline:
+      f.write("\n")
+
+
+def render_zoom_controls(target: str) -> str:
+  """Render standard Zoom In / Zoom Out / Reset View button controls for an SVG viewport."""
+  return (
+      f'<button type="button" id="{target}-zoom-in" onclick="zoomView(\'{target}\', 1.25)" class="btn-control" title="Zoom In">Zoom In</button>\n'
+      f'            <button type="button" id="{target}-zoom-out" onclick="zoomView(\'{target}\', 0.8)" class="btn-control" title="Zoom Out">Zoom Out</button>\n'
+      f'            <button type="button" id="{target}-reset" onclick="resetView(\'{target}\')" class="btn-control" title="Reset View">Reset View</button>'
+  )
 
 
 def has_3d_sdf(sdf_content: str | None) -> bool:
@@ -170,3 +265,39 @@ def resolve_clinical_data(
 def utc_now_iso() -> str:
   """Return current UTC timestamp in ISO-8601 format."""
   return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def build_dashboard_payload(
+    *,
+    title: str,
+    disclaimer: str,
+    query_context: dict[str, Any] | None,
+    compound_data: dict[str, Any] | None,
+    sdf_content: str | None,
+    svg_content: str | None,
+    activity_data: dict[str, Any] | None,
+    drug_data: dict[str, Any] | None,
+    similarity_data: dict[str, Any] | None,
+) -> dict[str, Any]:
+  """Build the consolidated dashboard schema payload shared by data.json and #dashboard-data."""
+  mechanisms, indications = resolve_clinical_data(compound_data, drug_data)
+  return {
+      "metadata": {
+          "title": title,
+          "generated_at": utc_now_iso(),
+          "chembl_release": CHEMBL_RELEASE,
+          "skill_version": SKILL_VERSION,
+          "disclaimer": disclaimer,
+      },
+      "query_context": query_context or {},
+      "molecule": compound_data,
+      "structures": {
+          "has_3d": has_3d_sdf(sdf_content),
+          "sdf": sdf_content or "",
+          "svg": svg_content or "",
+      },
+      "bioactivities": activity_data.get("activities", []) if activity_data else [],
+      "mechanisms": mechanisms,
+      "indications": indications,
+      "similarities": similarity_data.get("molecules", []) if similarity_data else [],
+  }
