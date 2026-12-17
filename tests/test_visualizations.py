@@ -243,6 +243,55 @@ class TestVisualizations(unittest.TestCase):
     for script_body in exec_scripts:
       self.assertNotIn("alert(", script_body)
 
+  def test_sanitize_svg_blocks_xss_bypasses_and_dtd_while_preserving_valid_svg(self):
+    """Verify XML allowlist SVG sanitizer defeats regex bypasses, DTDs, and unsafe CSS/URIs."""
+    # Malformed HTML-style XSS payloads and DTD/entity declarations must fail closed to "".
+    fail_closed_payloads = (
+        "<svg/onload=alert(1)></svg>",
+        "<svg><scr<script/>ipt>alert(1)</scr<script/>ipt></svg>",
+        "<svg><a href=javascript:alert(1)><rect width='10' height='10'/></a></svg>",
+        "<svg></svg><img/src=x/onerror=alert(1)>",
+        '<!DOCTYPE svg [<!ENTITY x "boom">]><svg xmlns="http://www.w3.org/2000/svg"><text>&x;</text></svg>',
+    )
+    for payload in fail_closed_payloads:
+      with self.subTest(payload=payload[:40]):
+        self.assertEqual(visualize_compound.sanitize_svg(payload), "")
+
+    # Well-formed XML SVGs with active tags, foreign namespaces, or unsafe CSS/URIs must strip them.
+    strip_payloads = (
+        ('<svg xmlns="http://www.w3.org/2000/svg"><a href="&#106;avascript:alert(1)"><circle cx="5" cy="5" r="5"/></a></svg>', ("javascript:", "<a")),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"/></svg>', ("<iframe", "srcdoc", "alert(")),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><animate onbegin="alert(1)" attributeName="x" dur="1s"/></svg>', ("<animate", "onbegin")),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="href" to="javascript:alert(1)"/></svg>', ("<set", "javascript:")),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.test/x.svg#p"/></svg>', ("evil.test", "href=")),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.test/a.css);</style></svg>', ("@import", "evil.test")),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><style>&lt;/style&gt;&lt;script&gt;alert(1)&lt;/script&gt;</style></svg>', ("<script", "alert(")),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:url\t(https://evil.test/x)}</style></svg>', ("evil.test",)),
+        ('<svg xmlns="http://www.w3.org/2000/svg"><style>rect{fill:u\\72 l(https://evil.test/x)}</style></svg>', ("evil.test",)),
+        ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:h="http://www.w3.org/1999/xhtml"><h:script>alert(1)</h:script></svg>', ("script", "alert(")),
+    )
+    for payload, forbidden in strip_payloads:
+      with self.subTest(payload=payload[:50]):
+        cleaned = visualize_compound.sanitize_svg(payload)
+        for token in forbidden:
+          self.assertNotIn(token, cleaned.lower())
+
+    # Valid RDKit-style SVG (XML decl, white background rect, path, local <use>) is preserved cleanly.
+    rdkit_svg = (
+        "<?xml version='1.0' encoding='iso-8859-1'?>\n"
+        "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='0 0 100 100'>"
+        "<defs><circle id='a1' cx='10' cy='10' r='5'/></defs>"
+        "<rect style='opacity:1.0;fill:#FFFFFF;stroke:none' width='100' height='100'/>"
+        "<path d='M 0,0 L 50,50' style='fill:none;stroke:#000000;stroke-width:2px'/>"
+        "<use xlink:href='#a1'/>"
+        "</svg>"
+    )
+    cleaned_rdkit = visualize_compound.sanitize_svg(rdkit_svg)
+    self.assertIn("<path ", cleaned_rdkit)
+    self.assertIn('href="#a1"', cleaned_rdkit)
+    self.assertNotIn("#FFFFFF", cleaned_rdkit)
+    self.assertEqual(cleaned_rdkit, visualize_compound.sanitize_svg(cleaned_rdkit))
+
   def test_similarity_gallery_tier_and_heavy_mwt_slider(self):
     """Verify 84.7% uses Amber (<85%) and MW > 800 Da expands slider max dynamically."""
     sim_data = {

@@ -27,6 +27,7 @@ import math
 import os
 import re
 from typing import Any
+import xml.etree.ElementTree as ET
 
 from _common import (
     COLOR_AMBER,
@@ -47,36 +48,201 @@ from _common import (
     write_text_file,
 )
 
+_SVG_NS = "http://www.w3.org/2000/svg"
+_XLINK_NS = "http://www.w3.org/1999/xlink"
+_XML_NS = "http://www.w3.org/XML/1998/namespace"
+ET.register_namespace("", _SVG_NS)
+
 _SVG_TAG_RE = re.compile(r"<svg\b", re.IGNORECASE)
-
-# Security sanitization patterns: strip active scripts, foreignObject, inline handlers, and unsafe URIs.
-_SVG_SECURITY_PATTERNS = (
-    re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<script\b[^>]*/?>", re.IGNORECASE),
-    re.compile(r"<foreignObject\b[^>]*>.*?</foreignObject>", re.IGNORECASE | re.DOTALL),
-    re.compile(r"<foreignObject\b[^>]*/?>", re.IGNORECASE),
-    re.compile(r'\s+on[a-z]+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)', re.IGNORECASE),
-    re.compile(
-        r'\s+(?:xlink:)?(?:href|src)\s*=\s*(?:"\s*(?:javascript|vbscript|data:text/html)[^"]*"|\'\s*(?:javascript|vbscript|data:text/html)[^\']*\')',
-        re.IGNORECASE,
-    ),
+_SVG_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_LOCAL_FRAGMENT_RE = re.compile(r"^#[A-Za-z_][A-Za-z0-9_.:-]*$")
+_CSS_URL_OPEN_RE = re.compile(r"url\s*\(", re.IGNORECASE)
+_CSS_URL_RE = re.compile(r"url\s*\(([^)]*)\)", re.IGNORECASE)
+_CSS_UNSAFE_RE = re.compile(
+    r"[<>\\]|@import\b|@charset\b|expression\s*\(|(?:javascript|vbscript|data)\s*:|behavior\s*:|-moz-binding",
+    re.IGNORECASE,
 )
-
-# Cosmetic theme adaptation patterns: remove opaque white background rects and non-theme fonts.
-_SVG_THEME_PATTERNS = (
-    re.compile(r'<rect[^>]*fill=["\'](?:#(?:ffffff|fff)|white)["\'][^>]*/>', re.IGNORECASE),
-    re.compile(r"(?:Roboto|Inter),?\s*", re.IGNORECASE),
+_WHITE_FILL_RE = re.compile(
+    r"(?:^|;)\s*fill\s*:\s*(?:#(?:ffffff|fff)|white)\s*(?:;|$)",
+    re.IGNORECASE,
 )
+_NON_THEME_FONT_RE = re.compile(r"(?:Roboto|Inter),?\s*", re.IGNORECASE)
+
+_ALLOWED_SVG_TAGS = frozenset((
+    "svg",
+    "g",
+    "defs",
+    "style",
+    "title",
+    "desc",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "path",
+    "text",
+    "tspan",
+    "clipPath",
+    "linearGradient",
+    "radialGradient",
+    "stop",
+    "symbol",
+    "marker",
+    "use",
+))
+
+_ALLOWED_SVG_ATTRS = frozenset((
+    "viewBox", "width", "height", "x", "y", "x1", "y1", "x2", "y2",
+    "cx", "cy", "r", "rx", "ry", "dx", "dy", "d", "points",
+    "fill", "fill-opacity", "fill-rule",
+    "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
+    "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "stroke-opacity",
+    "opacity", "color", "display", "visibility",
+    "style", "class", "id", "transform",
+    "font-family", "font-size", "font-weight", "font-style",
+    "text-anchor", "dominant-baseline", "alignment-baseline",
+    "letter-spacing", "text-rendering", "shape-rendering",
+    "preserveAspectRatio", "version", "baseProfile",
+    "offset", "stop-color", "stop-opacity",
+    "gradientUnits", "gradientTransform", "spreadMethod",
+    "fx", "fy", "clip-path", "clip-rule", "clipPathUnits",
+    "marker-start", "marker-mid", "marker-end",
+    "markerWidth", "markerHeight", "markerUnits", "refX", "refY", "orient",
+    "vector-effect", "paint-order", "space",
+    "aria-label", "aria-hidden", "role",
+))
+
+_PAINT_REF_ATTRS = frozenset((
+    "fill", "stroke", "clip-path", "marker-start", "marker-mid", "marker-end",
+))
+
+
+def _split_xml_name(name: str) -> tuple[str, str]:
+  """Split an ElementTree Clark-notation name into (namespace, local_name)."""
+  if name.startswith("{"):
+    ns, _, local = name[1:].partition("}")
+    return ns, local
+  return "", name
+
+
+def _has_safe_css_urls(value: str) -> bool:
+  """Return True only when every url(...) reference targets a local #fragment."""
+  opens = _CSS_URL_OPEN_RE.findall(value)
+  if not opens:
+    return True
+  matches = _CSS_URL_RE.findall(value)
+  if len(matches) != len(opens):
+    return False
+  return all(_LOCAL_FRAGMENT_RE.match(target.strip().strip("\"'")) for target in matches)
+
+
+def _is_safe_css(css: str) -> bool:
+  """Validate CSS declarations/rules against script, external URL, and tag breakout vectors."""
+  return not _CSS_UNSAFE_RE.search(css) and _has_safe_css_urls(css)
+
+
+def _is_white_background_rect(local_tag: str, attrib: dict[str, str]) -> bool:
+  """Detect opaque white background <rect> elements emitted by RDKit/ChEMBL."""
+  if local_tag != "rect":
+    return False
+  fill = attrib.get("fill", "").strip().lower()
+  if fill in ("#ffffff", "#fff", "white"):
+    return True
+  style = attrib.get("style", "")
+  return bool(style and _WHITE_FILL_RE.search(style))
+
+
+def _sanitize_svg_element(src: ET.Element) -> ET.Element | None:
+  """Recursively rebuild an allowlisted SVG element tree, dropping active/unsafe nodes."""
+  ns, local_tag = _split_xml_name(src.tag)
+  if ns not in ("", _SVG_NS) or local_tag not in _ALLOWED_SVG_TAGS:
+    return None
+
+  clean_attrib: dict[str, str] = {}
+  for raw_key, raw_val in src.attrib.items():
+    attr_ns, attr_local = _split_xml_name(raw_key)
+    val = str(raw_val)
+
+    if attr_local.lower().startswith("on"):
+      continue
+
+    # Allow local fragment href ONLY on <use> (never external URLs or javascript:/data:).
+    if attr_local == "href" and attr_ns in ("", _SVG_NS, _XLINK_NS):
+      if local_tag == "use" and _LOCAL_FRAGMENT_RE.match(val.strip()):
+        clean_attrib["href"] = val.strip()
+      continue
+
+    if attr_ns not in ("", _SVG_NS, _XML_NS) or attr_local not in _ALLOWED_SVG_ATTRS:
+      continue
+    if attr_ns == _XML_NS and attr_local != "space":
+      continue
+
+    if attr_local == "style":
+      val = _NON_THEME_FONT_RE.sub("", val)
+      if not _is_safe_css(val):
+        continue
+    elif attr_local == "font-family":
+      val = _NON_THEME_FONT_RE.sub("", val)
+    elif attr_local in _PAINT_REF_ATTRS:
+      if _CSS_UNSAFE_RE.search(val) or not _has_safe_css_urls(val):
+        continue
+    elif _CSS_UNSAFE_RE.search(val):
+      continue
+
+    out_key = f"{{{_XML_NS}}}space" if attr_ns == _XML_NS else attr_local
+    clean_attrib[out_key] = val
+
+  if _is_white_background_rect(local_tag, clean_attrib):
+    return None
+
+  dst = ET.Element(f"{{{_SVG_NS}}}{local_tag}", clean_attrib)
+
+  if local_tag == "style":
+    css_text = _NON_THEME_FONT_RE.sub("", src.text or "")
+    if not css_text.strip() or not _is_safe_css(css_text):
+      return None
+    dst.text = css_text
+    return dst
+
+  if src.text:
+    dst.text = src.text
+
+  for child in src:
+    clean_child = _sanitize_svg_element(child)
+    if clean_child is not None:
+      if child.tail:
+        clean_child.tail = child.tail
+      dst.append(clean_child)
+    elif child.tail:
+      # Preserve plain text following a dropped inline element without reviving the element.
+      if len(dst):
+        dst[-1].tail = (dst[-1].tail or "") + child.tail
+      else:
+        dst.text = (dst.text or "") + child.tail
+
+  return dst
 
 
 def sanitize_svg(svg: str) -> str:
-  """Strip active script, foreignObject, event handlers, and unsafe URIs from SVG."""
-  cleaned = svg
-  for pattern in _SVG_SECURITY_PATTERNS:
-    cleaned = pattern.sub("", cleaned)
-  for pattern in _SVG_THEME_PATTERNS:
-    cleaned = pattern.sub("", cleaned)
-  return cleaned
+  """Parse and rebuild SVG using a strict XML allowlist; fail closed on malformed or unsafe markup."""
+  if not svg or not isinstance(svg, str):
+    return ""
+  cleaned_input = svg.lstrip("\ufeff \t\r\n")
+  if not cleaned_input or _SVG_DTD_RE.search(cleaned_input):
+    return ""
+  try:
+    root = ET.fromstring(cleaned_input)
+  except ET.ParseError:
+    return ""
+  root_ns, root_tag = _split_xml_name(root.tag)
+  if root_ns not in ("", _SVG_NS) or root_tag != "svg":
+    return ""
+  sanitized_root = _sanitize_svg_element(root)
+  if sanitized_root is None:
+    return ""
+  return ET.tostring(sanitized_root, encoding="unicode")
 
 
 RO5_THRESHOLDS = {
