@@ -12,7 +12,7 @@ The dashboard payload is a structured JSON object embedded within the compiled H
     "title": "Compound Analysis: CHEMBL25 (Aspirin)",
     "generated_at": "2026-09-18T15:00:00Z",
     "chembl_release": "ChEMBL_34",
-    "skill_version": "1.0.0",
+    "skill_version": "2.0.0",
     "disclaimer": "ChEMBL bioactivity values, molecular properties, and predicted data are aggregated from literature and high-throughput screens and must be experimentally validated before medicinal or therapeutic use."
   },
   "molecule": {
@@ -117,7 +117,7 @@ The dashboard payload is a structured JSON object embedded within the compiled H
 
 ### 3. Structures Object
 - `has_3d` (boolean): Indicates whether 3D conformer coordinates are present.
-- `sdf` (string): Raw MDL/SDF string for 3D conformer WebGL rendering.
+- `sdf` (string): Raw MDL/SDF string for interactive 3D conformer SVG projection rendering.
 - `svg` (string): Raw SVG markup for 2D chemical structure rendering.
 
 ### 4. Bioactivities Array

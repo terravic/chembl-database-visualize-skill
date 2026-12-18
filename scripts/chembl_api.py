@@ -38,6 +38,7 @@ import urllib.request
 from _common import (
     CHEMBL_RELEASE,
     RateLimiter,
+    SKILL_VERSION,
     UNIT_CONVERSION_TO_NM,
     configure_stdio,
     get_project_root,
@@ -45,6 +46,7 @@ from _common import (
     non_empty_str,
     normalize_value_to_nm,
     to_relative_path,
+    write_bytes_file,
     write_json_file,
 )
 
@@ -58,7 +60,7 @@ _FILE_LICENSE_NOTICE = (
     " https://www.ebi.ac.uk/chembl/"
 )
 _REQUEST_HEADERS = {
-    "User-Agent": "chembl-database-visualize/1.0.0 (Automated Scientific Agent)",
+    "User-Agent": f"chembl-database-visualize/{SKILL_VERSION} (Automated Scientific Agent)",
     "Accept": "*/*",
     "Accept-Encoding": "gzip",
 }
@@ -122,12 +124,17 @@ class StandardHttpClient:
     req = urllib.request.Request(url, headers=_REQUEST_HEADERS)
     with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_S) as resp:
       data = resp.read()
-      if (resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+      encodings = {
+          tok.strip().lower()
+          for tok in (resp.headers.get("Content-Encoding") or "").split(",")
+          if tok.strip()
+      }
+      if "gzip" in encodings and data:
         return gzip.decompress(data)
       return data
 
   def fetch_json(self, url: str) -> dict[str, Any]:
-    return json.loads(self.fetch_bytes(url).decode("utf-8"))
+    return json.loads(self.fetch_bytes(url).decode("utf-8-sig"))
 
   def fetch_bytes(self, url: str) -> bytes:
     for attempt in range(_MAX_RETRIES + 1):
@@ -176,7 +183,7 @@ def _load_sample_fixture(filename: str) -> Any:
   for path in candidates:
     try:
       if filename.endswith(".json"):
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
           return json.load(f)
       with open(path, "rb") as f:
         return f.read()
@@ -225,12 +232,10 @@ def _emit_json_result(result: Any, output_path: str) -> None:
 
 
 def _write_binary_file(output_path: str, content: bytes, message: str) -> dict[str, Any]:
-  """Write binary bytes to output_path (creating parent dirs) and return status payload."""
-  out_dir = os.path.dirname(output_path)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
-  with open(output_path, "wb") as f:
-    f.write(content)
+  """Atomically write binary bytes to output_path and return status payload."""
+  if not output_path or not output_path.strip():
+    raise ValueError("--output path must be non-empty")
+  write_bytes_file(output_path, content)
   return {
       "status": "success",
       "message": message,
@@ -241,6 +246,8 @@ def _write_binary_file(output_path: str, content: bytes, message: str) -> dict[s
 
 def _normalize_activity_records(data: dict[str, Any]) -> dict[str, Any]:
   """Normalize molar concentration activity values to nM (case-sensitive)."""
+  if not isinstance(data, dict):
+    return data
   activities = data.get("activities")
   if not isinstance(activities, list):
     return data
@@ -253,13 +260,20 @@ def _normalize_activity_records(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _make_request(url: str) -> dict[str, Any]:
-  """Send HTTP GET request to url and return parsed JSON."""
+  """Send HTTP GET request to url and return parsed JSON object."""
   try:
     client = _get_client()
     if hasattr(client, "fetch_json"):
-      return client.fetch_json(url)
-    content = client.fetch_bytes(url)
-    return json.loads(content.decode("utf-8"))
+      parsed = client.fetch_json(url)
+    else:
+      content = client.fetch_bytes(url)
+      parsed = json.loads(content.decode("utf-8-sig"))
+    if not isinstance(parsed, dict):
+      return {
+          "status": "error",
+          "message": f"Expected JSON object from API, got {type(parsed).__name__}",
+      }
+    return parsed
   except Exception as e:
     return {
         "status": "error",
@@ -291,20 +305,30 @@ def _build_url(
   api_name = ENDPOINT_MAP.get(endpoint, endpoint)
   params: list[tuple[str, Any]] = []
 
-  if item_id:
-    encoded_id = urllib.parse.quote(item_id, safe="")
+  selectors = sum(x is not None for x in (item_id, item_ids, search_query))
+  if selectors > 1:
+    raise ValueError("--id, --ids, and --search are mutually exclusive")
+
+  if item_id is not None:
+    clean_id = item_id.strip()
+    if not clean_id:
+      raise ValueError("--id must be a non-empty string")
+    encoded_id = urllib.parse.quote(clean_id, safe="")
     url = f"{BASE_URL}/{api_name}/{encoded_id}.json"
-  elif item_ids:
+  elif item_ids is not None:
     clean_ids = [i.strip() for i in item_ids if i.strip()]
     if not clean_ids:
       raise ValueError("--ids must contain at least one non-empty ID")
     ids_str = ";".join(urllib.parse.quote(i, safe="") for i in clean_ids)
     url = f"{BASE_URL}/{api_name}/set/{ids_str}.json"
-  elif search_query:
+  elif search_query is not None:
+    clean_query = search_query.strip()
+    if not clean_query:
+      raise ValueError("--search must be a non-empty string")
     if api_name not in SEARCHABLE_ENDPOINTS:
       raise ValueError(f"Endpoint '{endpoint}' does not support --search")
     url = f"{BASE_URL}/{api_name}/search.json"
-    params.append(("q", search_query))
+    params.append(("q", clean_query))
   else:
     url = f"{BASE_URL}/{api_name}.json"
 
@@ -343,25 +367,23 @@ def cmd_status(args: argparse.Namespace) -> None:
 def cmd_generic(args: argparse.Namespace) -> None:
   """Handle generic queries for standard ChEMBL endpoints."""
   cmd = args.command
+  ids_list = args.ids.split(";") if args.ids is not None else None
+  try:
+    url = _build_url(
+        endpoint=cmd,
+        item_id=args.id,
+        item_ids=ids_list,
+        search_query=args.search,
+        limit=args.limit,
+        offset=args.offset,
+        filters=args.filter,
+    )
+  except ValueError as e:
+    _fail_error({"status": "error", "message": str(e)})
 
   if args.mock:
-    if args.search and ENDPOINT_MAP.get(cmd, cmd) not in SEARCHABLE_ENDPOINTS:
-      _fail_error({"status": "error", "message": f"Endpoint '{cmd}' does not support --search"})
     result = _handle_generic_mock(args)
   else:
-    ids_list = args.ids.split(";") if args.ids else None
-    try:
-      url = _build_url(
-          endpoint=cmd,
-          item_id=args.id,
-          item_ids=ids_list,
-          search_query=args.search,
-          limit=args.limit,
-          offset=args.offset,
-          filters=args.filter,
-      )
-    except ValueError as e:
-      _fail_error({"status": "error", "message": str(e)})
     result = _make_request(url)
 
   if isinstance(result, dict) and result.get("status") == "error":
@@ -376,14 +398,15 @@ def cmd_generic(args: argparse.Namespace) -> None:
 def _mock_molecule(args: argparse.Namespace, cid: str) -> dict[str, Any]:
   """Synthesize or load mock response for the molecule endpoint."""
   if args.search:
-    q_lower = args.search.lower()
+    clean_search = args.search.strip()
+    q_lower = clean_search.lower()
     mol = None
     if "aspirin" in q_lower or "chembl25" in q_lower:
       mol = _load_sample_fixture("chembl25_aspirin.json")
     if not mol:
       mol = {
           "molecule_chembl_id": "CHEMBL_SEARCH_1",
-          "pref_name": args.search.upper(),
+          "pref_name": clean_search.upper(),
           "max_phase": 2,
           "molecule_structures": {
               "canonical_smiles": "c1ccccc1",
@@ -437,7 +460,7 @@ def _mock_molecule(args: argparse.Namespace, cid: str) -> dict[str, Any]:
 def _handle_generic_mock(args: argparse.Namespace) -> dict[str, Any]:
   """Synthesize or load mock response for generic endpoints."""
   cmd = args.command
-  cid = (args.id or "").upper()
+  cid = (args.id or "").strip().upper()
 
   if cmd == "molecule":
     return _mock_molecule(args, cid)
@@ -536,13 +559,13 @@ def _run_smiles_search(args: argparse.Namespace, endpoint_path: str) -> None:
 
 def cmd_similarity(args: argparse.Namespace) -> None:
   """Run server-side similarity search by SMILES."""
-  smiles_encoded = urllib.parse.quote(args.smiles, safe="")
+  smiles_encoded = urllib.parse.quote(args.smiles.strip(), safe="")
   _run_smiles_search(args, f"similarity/{smiles_encoded}/{args.similarity}.json")
 
 
 def cmd_substructure(args: argparse.Namespace) -> None:
   """Run server-side substructure search by SMILES."""
-  smiles_encoded = urllib.parse.quote(args.smiles, safe="")
+  smiles_encoded = urllib.parse.quote(args.smiles.strip(), safe="")
   _run_smiles_search(args, f"substructure/{smiles_encoded}.json")
 
 
@@ -555,25 +578,29 @@ def _emit_binary_result(result: dict[str, Any]) -> None:
 
 def cmd_image(args: argparse.Namespace) -> None:
   """Download compound 2D structure image."""
+  clean_id = args.id.strip()
   if args.mock:
-    fixture_bytes = _load_sample_fixture("chembl25_aspirin.svg") if args.id.upper() == "CHEMBL25" else None
+    fixture_bytes = _load_sample_fixture("chembl25_aspirin.svg") if clean_id.upper() == "CHEMBL25" else None
     if not fixture_bytes:
       fixture_bytes = (
           _load_sample_fixture("structure_fallback.svg")
           or b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='50'>Structure</text></svg>"
       )
-    result = _write_binary_file(
-        args.output,
-        fixture_bytes,
-        f"Saved mock image to {to_relative_path(args.output)}",
-    )
+    try:
+      result = _write_binary_file(
+          args.output,
+          fixture_bytes,
+          f"Saved mock image to {to_relative_path(args.output)}",
+      )
+    except (OSError, ValueError) as e:
+      result = {"status": "error", "message": f"Download failed: {e}"}
   else:
-    encoded_id = urllib.parse.quote(args.id, safe="")
+    encoded_id = urllib.parse.quote(clean_id, safe="")
     params: list[tuple[str, Any]] = []
     if args.dimensions is not None:
       params.append(("dimensions", args.dimensions))
     if args.engine:
-      params.append(("engine", args.engine))
+      params.append(("engine", args.engine.strip()))
     if args.img_format:
       params.append(("format", args.img_format))
     url = _append_query_params(f"{BASE_URL}/image/{encoded_id}", params)
@@ -585,19 +612,22 @@ def cmd_image(args: argparse.Namespace) -> None:
 def cmd_molecule_download(args: argparse.Namespace) -> None:
   """Download molecule structure file in SDF or MOL format."""
   fmt = args.dl_format
-  chembl_id = args.id
-  if not chembl_id or not chembl_id.strip():
+  chembl_id = (args.id or "").strip()
+  if not chembl_id:
     _fail_error({"status": "error", "message": "--id is required for --dl_format"})
 
   if args.mock:
     fixture_bytes = _load_sample_fixture("chembl25_aspirin.sdf") if chembl_id.upper() == "CHEMBL25" else None
     if not fixture_bytes:
       fixture_bytes = f"{chembl_id}\nMock 3D\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n$$$$\n".encode("utf-8")
-    result = _write_binary_file(
-        args.output,
-        fixture_bytes,
-        f"Saved mock {fmt.upper()} to {to_relative_path(args.output)}",
-    )
+    try:
+      result = _write_binary_file(
+          args.output,
+          fixture_bytes,
+          f"Saved mock {fmt.upper()} to {to_relative_path(args.output)}",
+      )
+    except (OSError, ValueError) as e:
+      result = {"status": "error", "message": f"Download failed: {e}"}
   else:
     encoded_id = urllib.parse.quote(chembl_id, safe="")
     url = f"{BASE_URL}/molecule/{encoded_id}.{fmt}"
@@ -642,22 +672,25 @@ def _add_output_mock_args(
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
   """Add shared arguments to a subparser."""
-  parser.add_argument("--id", type=str, help="Single ChEMBL ID or numeric ID")
-  parser.add_argument(
+  query_group = parser.add_mutually_exclusive_group()
+  query_group.add_argument("--id", type=non_empty_str, help="Single ChEMBL ID or numeric ID")
+  query_group.add_argument(
       "--ids",
-      type=str,
+      type=non_empty_str,
       help="Semicolon-separated list of IDs for batch fetch",
   )
-  parser.add_argument(
+  query_group.add_argument(
       "--search",
-      type=str,
+      type=non_empty_str,
       help="Free-text search query (only for searchable endpoints)",
   )
   _add_pagination_args(parser)
   parser.add_argument(
       "--filter",
       type=str,
-      nargs="*",
+      nargs="+",
+      action="extend",
+      default=None,
       help="Filter as KEY=VALUE pairs",
   )
   _add_output_mock_args(parser)
@@ -740,7 +773,7 @@ def build_parser() -> argparse.ArgumentParser:
   )
   sp_img.add_argument(
       "--engine",
-      type=str,
+      type=non_empty_str,
       default=None,
       help="Rendering engine (default: rdkit)",
   )

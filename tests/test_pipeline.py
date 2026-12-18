@@ -75,7 +75,7 @@ class TestPipelineIntegration(unittest.TestCase):
         "--mock",
         "-o", self.temp_dir,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     self.assertEqual(proc.returncode, 0, f"Pipeline failed: {proc.stderr}")
 
     # Verify generated artifacts
@@ -121,7 +121,7 @@ class TestPipelineIntegration(unittest.TestCase):
         "--mock",
         "-o", self.temp_dir,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     self.assertEqual(proc.returncode, 0, f"Target pipeline failed: {proc.stderr}")
 
     dashboard_path = os.path.join(self.temp_dir, "dashboard.html")
@@ -143,7 +143,7 @@ class TestPipelineIntegration(unittest.TestCase):
         "--mock",
         "-o", self.temp_dir,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     self.assertEqual(proc.returncode, 0, f"Similarity pipeline failed: {proc.stderr}")
 
     dashboard_path = os.path.join(self.temp_dir, "dashboard.html")
@@ -162,7 +162,7 @@ class TestPipelineIntegration(unittest.TestCase):
         "--mock",
         "-o", self.temp_dir,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     self.assertEqual(proc.returncode, 0, f"Search pipeline failed: {proc.stderr}")
 
     dashboard_path = os.path.join(self.temp_dir, "dashboard.html")
@@ -179,6 +179,8 @@ class TestPipelineIntegration(unittest.TestCase):
         [sys.executable, PIPELINE_SCRIPT, "--molecule", "CHEMBL25", "--mock", "-o", self.temp_dir],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     self.assertEqual(res1.returncode, 0, res1.stderr)
 
@@ -186,6 +188,8 @@ class TestPipelineIntegration(unittest.TestCase):
         [sys.executable, PIPELINE_SCRIPT, "--target", "CHEMBL203", "--mock", "-o", self.temp_dir],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     self.assertEqual(res2.returncode, 0, res2.stderr)
 
@@ -212,14 +216,14 @@ class TestPipelineIntegration(unittest.TestCase):
     )
     for label, cmd in cases:
       with self.subTest(case=label):
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         self.assertNotEqual(res.returncode, 0)
 
   def test_no_normalize_cli_summary_text(self):
     """Verify --no_normalize summary does not claim records were normalized."""
     proc = subprocess.run(
         [sys.executable, PIPELINE_SCRIPT, "--target", "CHEMBL203", "--no_normalize", "--mock", "-o", self.temp_dir],
-        capture_output=True, text=True,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     self.assertEqual(proc.returncode, 0, proc.stderr)
     self.assertNotIn("normalized to standard nM", proc.stdout)
@@ -252,7 +256,7 @@ class TestPipelineIntegration(unittest.TestCase):
           json.dump({"molecules": [], "page_meta": {"total_count": 0}}, f)
         return (0, '{"status":"success"}', "")
       if "generate_dashboard.py" in cmd[1]:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return (proc.returncode, proc.stdout, proc.stderr)
       raise AssertionError(f"Unexpected command invoked for empty SMILES: {cmd}")
 
@@ -294,7 +298,7 @@ class TestPipelineIntegration(unittest.TestCase):
           return (0, '{"status":"success"}', "")
         return (1, "", '{"status":"error","message":"404"}')
       if "generate_dashboard.py" in cmd[1]:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         return (proc.returncode, proc.stdout, proc.stderr)
       return (0, "", "")
 
@@ -326,6 +330,67 @@ class TestPipelineIntegration(unittest.TestCase):
     with mock.patch.object(run_pipeline, "get_workspace_root", return_value=ro_root):
       with mock.patch("os.makedirs", side_effect=PermissionError("read-only")):
         run_pipeline.verify_license_guard()
+
+  def test_bom_and_invalid_utf8_cli_and_filesystem_edge_cases(self):
+    """Verify UTF-8 BOM JSON succeeds, invalid UTF-8 fails cleanly, and file/symlink/timeout edges are handled."""
+    # 1. UTF-8 BOM JSON is accepted cleanly by generate_dashboard.py
+    bom_mol = os.path.join(self.temp_dir, "bom_mol.json")
+    with open(bom_mol, "wb") as f:
+      f.write("\ufeff{\"molecule_chembl_id\":\"CHEMBL25\",\"pref_name\":\"ASPIRIN\"}".encode("utf-8"))
+    bom_out = os.path.join(self.temp_dir, "bom.html")
+    res_bom = subprocess.run(
+        [sys.executable, GEN_DASHBOARD_SCRIPT, "--compound_json", bom_mol, "-o", bom_out],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    self.assertEqual(res_bom.returncode, 0, res_bom.stderr)
+    self.assertTrue(os.path.isfile(bom_out))
+
+    # 2. Invalid UTF-8 bytes fail closed via parser.error (exit 2, no traceback)
+    bad_utf8 = os.path.join(self.temp_dir, "bad_utf8.json")
+    with open(bad_utf8, "wb") as f:
+      f.write(b"\xff\xfe\x00\x01")
+    res_bad = subprocess.run(
+        [sys.executable, GEN_DASHBOARD_SCRIPT, "--compound_json", bad_utf8, "-o", bom_out],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    self.assertNotEqual(res_bad.returncode, 0)
+    self.assertNotIn("Traceback", res_bad.stderr)
+    self.assertIsNone(run_pipeline._load_valid_json(bad_utf8))
+
+    # 3. --output_dir pointing to an existing regular file fails closed cleanly
+    blocker = os.path.join(self.temp_dir, "not_a_dir")
+    with open(blocker, "w", encoding="utf-8") as f:
+      f.write("file")
+    res_file = subprocess.run(
+        [sys.executable, PIPELINE_SCRIPT, "--molecule", "CHEMBL25", "--mock", "-o", blocker],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    self.assertNotEqual(res_file.returncode, 0)
+    self.assertNotIn("Traceback", res_file.stderr)
+
+    # 4. --artifact_dir aliasing --output_dir via symlink does not raise SameFileError
+    out_real = os.path.join(self.temp_dir, "real_out")
+    os.makedirs(out_real, exist_ok=True)
+    alias_dir = os.path.join(self.temp_dir, "alias_out")
+    try:
+      os.symlink(out_real, alias_dir)
+    except OSError:
+      alias_dir = out_real
+    res_alias = subprocess.run(
+        [sys.executable, PIPELINE_SCRIPT, "--molecule", "CHEMBL25", "--mock", "--artifact_dir", alias_dir, "-o", out_real],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    self.assertEqual(res_alias.returncode, 0, res_alias.stderr)
+
+    # 5. run_cmd handles subprocess.TimeoutExpired cleanly and forces child PYTHONIOENCODING=utf-8
+    with mock.patch.object(
+        run_pipeline.subprocess,
+        "run",
+        side_effect=subprocess.TimeoutExpired(cmd=["python"], timeout=5),
+    ):
+      code, _, err = run_pipeline.run_cmd(["python"], timeout=5)
+    self.assertEqual(code, 124)
+    self.assertIn("timed out", err)
 
 
 if __name__ == "__main__":

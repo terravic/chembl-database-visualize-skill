@@ -96,7 +96,8 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
   potency_counts = {"high": 0, "moderate": 0, "weak": 0}
   target_affinities: dict[str, list[float]] = {}
 
-  for rec in (raw_activities or ()):
+  records_in = raw_activities if isinstance(raw_activities, (list, tuple)) else ()
+  for rec in records_in:
     if not isinstance(rec, dict):
       continue
     std_val = _extract_normalized_nm(rec)
@@ -108,19 +109,23 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
     if bucket is not None:
       potency_counts[bucket] += 1
 
+    raw_act_id = rec.get("activity_id")
+    act_id = raw_act_id if raw_act_id not in (None, "") else "N/A"
+    target_name = str(rec.get("target_pref_name") or rec.get("target_name") or "Unspecified Target")
+
     item = {
-        "activity_id": rec.get("activity_id") or "N/A",
-        "assay_chembl_id": rec.get("assay_chembl_id") or "N/A",
-        "target_chembl_id": rec.get("target_chembl_id") or "N/A",
-        "target_pref_name": rec.get("target_pref_name") or rec.get("target_name") or "Unspecified Target",
-        "target_organism": rec.get("target_organism") or "Unknown",
-        "standard_type": rec.get("standard_type") or "N/A",
-        "standard_relation": rec.get("standard_relation") or "=",
+        "activity_id": act_id,
+        "assay_chembl_id": str(rec.get("assay_chembl_id") or "N/A"),
+        "target_chembl_id": str(rec.get("target_chembl_id") or "N/A"),
+        "target_pref_name": target_name,
+        "target_organism": str(rec.get("target_organism") or "Unknown"),
+        "standard_type": str(rec.get("standard_type") or "N/A"),
+        "standard_relation": str(rec.get("standard_relation") or "="),
         "normalized_value_nM": std_val,
         "pIC50": pic50,
         "potency_tier": tier,
         "is_inactive_anomaly": bucket == "weak",
-        "document_chembl_id": rec.get("document_chembl_id") or "N/A",
+        "document_chembl_id": str(rec.get("document_chembl_id") or "N/A"),
     }
     processed.append(item)
 
@@ -200,7 +205,7 @@ def generate_histogram_svg(
   bins, finite_count = _bin_pic50_values(pic50_values, presorted_finite=_presorted_finite)
 
   if finite_count == 0:
-    return f"""<svg viewBox="0 0 {width} {height}" width="100%" height="100%">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" height="100%">
       <rect width="{width}" height="{height}" fill="transparent"/>
       <text x="{width/2}" y="{height/2}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary, #787774)">No numerical pIC50 records available</text>
     </svg>"""
@@ -263,18 +268,18 @@ def _render_activity_row(record: dict[str, Any]) -> str:
     anomaly_cell = '<span class="status-alert alert-critical">&gt;10 &mu;M Threshold</span>'
     val_color = f"color:{COLOR_ROSE};font-weight:600;"
   else:
-    anomaly_cell = f'<span class="mono-secondary">{html.escape(record["assay_chembl_id"])}</span>'
+    anomaly_cell = f'<span class="mono-secondary">{html.escape(str(record["assay_chembl_id"]))}</span>'
     is_potent = record["pIC50"] is not None and record["pIC50"] >= 7.0
     val_color = f"color:{COLOR_EMERALD};font-weight:600;" if is_potent else f"color:{COLOR_AMBER};"
 
-  target_name = html.escape(record["target_pref_name"])
+  target_name = html.escape(str(record["target_pref_name"]))
   return (
       f"""<tr class="table-row">
           <td class="cell-mono">{html.escape(str(record['activity_id']))}</td>
           <td class="cell-mono cell-truncate" title="{target_name}">{target_name}</td>
-          <td class="cell-mono mono-secondary">{html.escape(record['target_organism'])}</td>
-          <td class="cell-mono" style="color:{COLOR_INDIGO};font-weight:600;">{html.escape(record['standard_type'])}</td>
-          <td class="cell-mono">{html.escape(record['standard_relation'])} {val_str}</td>
+          <td class="cell-mono mono-secondary">{html.escape(str(record['target_organism']))}</td>
+          <td class="cell-mono" style="color:{COLOR_INDIGO};font-weight:600;">{html.escape(str(record['standard_type']))}</td>
+          <td class="cell-mono">{html.escape(str(record['standard_relation']))} {val_str}</td>
           <td class="cell-mono" style="{val_color}">{pic50_str}</td>
           <td class="cell-mono">{anomaly_cell}</td>
         </tr>"""
@@ -283,7 +288,7 @@ def _render_activity_row(record: dict[str, Any]) -> str:
 
 def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
   """Render flat Bento bioactivity distribution and monospace table section."""
-  raw_list = activity_data.get("activities", [])
+  raw_list = activity_data.get("activities", []) if isinstance(activity_data, dict) else []
   processed = process_activities(raw_list)
   records = processed["records"]
   stats = processed["stats"]
@@ -305,7 +310,7 @@ def render_bioactivity_card(activity_data: dict[str, Any]) -> str:
       <span class="mono-meta">Concentration normalized to nM</span>
     </div>
     <div class="control-group">
-      <input type="text" id="activity-table-search" placeholder="Filter target or assay..." oninput="filterActivityTable()" class="input-filter"/>
+      <input type="text" id="activity-table-search" aria-label="Filter bioactivity table by target or assay" placeholder="Filter target or assay..." oninput="filterActivityTable()" class="input-filter"/>
       <button type="button" onclick="resetActivityFilter()" class="btn-control">Reset</button>
     </div>
   </div>

@@ -69,6 +69,7 @@ The workflow diagram above illustrates the end-to-end architecture:
 |   |-- egfr_activities.json
 |   '-- similarity_aspirin.json
 |-- scripts/
+|   |-- _common.py
 |   |-- chembl_api.py
 |   |-- generate_dashboard.py
 |   |-- run_pipeline.py
@@ -114,7 +115,7 @@ This skill acts as an automated research assistant for exploring medicinal chemi
 - **What the skill does**:
   The skill retrieves the clinical profile for Aspirin, identifies its approved indications (such as pain relief, fever reduction, and cardiovascular prophylaxis), extracts its mechanism of action (blocking Cyclooxygenase-1 and Cyclooxygenase-2 enzymes), verifies that it satisfies all four Lipinski oral drug-likeness criteria, and builds an interactive dashboard.
 - **How to explore the result**:
-  Open the generated file `./output/aspirin/dashboard.html` (or `./dashboard.html`) in any modern web browser. You can click and drag to rotate the 3D molecule in the `Structural Data Diagram`, switch between `Sticks`, `Ball & Stick`, `Spheres`, and `Surface` views, toggle functional group highlights on the `2D Chemical Structure`, use `Zoom In`, `Zoom Out`, and `Reset View` on any diagram, and switch between Light Mode and Dark Mode using the top-right theme button.
+  Open the generated file `./output/aspirin/dashboard.html` (or `./dashboard.html`) in any modern web browser. You can click and drag to rotate the 3D molecule in the `Structural Data Diagram`, switch between `Sticks`, `Ball & Stick`, `Spheres`, and `Surface` views, toggle functional group highlights on the `2D Chemical Structure`, use `Zoom In`, `Zoom Out`, and `Reset View` on any diagram, and switch between Light, Dark, and System themes using the top-right theme selector.
 
 #### Scenario 2: Evaluating Compounds Tested Against a Disease Protein (EGFR)
 - **Question to ask**:

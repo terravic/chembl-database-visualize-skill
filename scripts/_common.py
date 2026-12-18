@@ -23,6 +23,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -153,12 +154,12 @@ def load_json_object_cli(
   if not path.strip():
     parser.error(f"{flag} file not found: {path!r}")
   try:
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
       obj = json.load(f)
-  except OSError:
-    parser.error(f"{flag} file not found: {path!r}")
-  except json.JSONDecodeError as e:
-    parser.error(f"{flag} is not valid JSON: {e}")
+  except OSError as e:
+    parser.error(f"{flag} could not be read ({e.strerror or e}): {path!r}")
+  except (json.JSONDecodeError, UnicodeDecodeError) as e:
+    parser.error(f"{flag} is not valid UTF-8 JSON: {e}")
   if not isinstance(obj, dict):
     parser.error(f"{flag} must contain a JSON object, got {type(obj).__name__}")
   return obj
@@ -175,15 +176,17 @@ def load_text_file_cli(
   if not path.strip():
     parser.error(f"{flag} file not found: {path!r}")
   try:
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
       return f.read()
-  except OSError:
-    parser.error(f"{flag} file not found: {path!r}")
+  except OSError as e:
+    parser.error(f"{flag} could not be read ({e.strerror or e}): {path!r}")
 
 
-def normalize_value_to_nm(raw_val: Any, raw_units: str | None) -> float | None:
+def normalize_value_to_nm(raw_val: Any, raw_units: Any) -> float | None:
   """Convert a finite molar concentration value to nM (case-sensitive units)."""
-  factor = UNIT_CONVERSION_TO_NM.get((raw_units or "").strip())
+  if not isinstance(raw_units, str):
+    return None
+  factor = UNIT_CONVERSION_TO_NM.get(raw_units.strip())
   if factor is None:
     return None
   val_float = parse_finite_float(raw_val)
@@ -203,32 +206,57 @@ def format_phase_label(raw_phase: Any, default: str = "Preclinical") -> str:
   """Format ChEMBL phase value (numeric or string like '4.0') for display."""
   if raw_phase is None:
     return default
+  if isinstance(raw_phase, str) and not raw_phase.strip():
+    return default
   phase_f = parse_finite_float(raw_phase)
   if phase_f is not None:
     phase_num = int(phase_f) if phase_f.is_integer() else phase_f
     return f"Phase {phase_num}"
   # Reject bool/NaN/Inf (which failed parse_finite_float above) back to default.
-  return default if isinstance(raw_phase, (bool, int, float)) else f"Phase {raw_phase}"
+  return default if isinstance(raw_phase, (bool, int, float)) else f"Phase {str(raw_phase).strip()}"
+
+
+def sanitize_json_payload(obj: Any) -> Any:
+  """Replace non-finite floats (NaN/Inf) with None for strict RFC 8259 JSON."""
+  if isinstance(obj, float):
+    return obj if math.isfinite(obj) else None
+  if isinstance(obj, dict):
+    return {k: sanitize_json_payload(v) for k, v in obj.items()}
+  if isinstance(obj, (list, tuple)):
+    return [sanitize_json_payload(v) for v in obj]
+  return obj
+
+
+def write_bytes_file(path: str, content: bytes) -> None:
+  """Atomically write bytes to path via a same-directory temp file (Windows-safe)."""
+  abs_path = os.path.abspath(path)
+  out_dir = os.path.dirname(abs_path)
+  if out_dir:
+    os.makedirs(out_dir, exist_ok=True)
+  fd, tmp_path = tempfile.mkstemp(dir=out_dir or ".", prefix=".tmp_", suffix=".part")
+  try:
+    with os.fdopen(fd, "wb") as f:
+      f.write(content)
+    os.replace(tmp_path, abs_path)
+  except BaseException:
+    try:
+      os.unlink(tmp_path)
+    except OSError:
+      pass
+    raise
 
 
 def write_text_file(path: str, content: str) -> None:
-  """Write UTF-8 text to path, creating parent directories if needed."""
-  out_dir = os.path.dirname(path)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
-  with open(path, "w", encoding="utf-8") as f:
-    f.write(content)
+  """Atomically write UTF-8 text to path, creating parent directories if needed."""
+  write_bytes_file(path, content.encode("utf-8"))
 
 
 def write_json_file(path: str, payload: Any, *, trailing_newline: bool = False) -> None:
-  """Write indented UTF-8 JSON to path, creating parent directories if needed."""
-  out_dir = os.path.dirname(path)
-  if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
-  with open(path, "w", encoding="utf-8") as f:
-    json.dump(payload, f, indent=2)
-    if trailing_newline:
-      f.write("\n")
+  """Atomically write strict indented UTF-8 JSON to path."""
+  serialized = json.dumps(sanitize_json_payload(payload), indent=2, allow_nan=False)
+  if trailing_newline:
+    serialized += "\n"
+  write_text_file(path, serialized)
 
 
 def render_zoom_controls(target: str) -> str:
@@ -245,19 +273,25 @@ def has_3d_sdf(sdf_content: str | None) -> bool:
   return bool(sdf_content and ("V2000" in sdf_content or "V3000" in sdf_content))
 
 
+def _as_dict_list(value: Any) -> list[dict[str, Any]]:
+  """Return dict elements from a list/tuple, or an empty list for non-list inputs."""
+  if not isinstance(value, (list, tuple)):
+    return []
+  return [item for item in value if isinstance(item, dict)]
+
+
 def resolve_clinical_data(
     compound_data: dict[str, Any] | None,
     drug_data: dict[str, Any] | None,
-) -> tuple[list[Any], list[Any]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
   """Resolve mechanisms and indications from drug_data with compound_data fallback."""
-  drug = drug_data or {}
-  mol = compound_data or {}
-  mechanisms = drug.get("mechanisms") or mol.get("mechanisms") or []
+  drug = drug_data if isinstance(drug_data, dict) else {}
+  mol = compound_data if isinstance(compound_data, dict) else {}
+  mechanisms = _as_dict_list(drug.get("mechanisms")) or _as_dict_list(mol.get("mechanisms"))
   indications = (
-      drug.get("drug_indications")
-      or drug.get("indications")
-      or mol.get("indications")
-      or []
+      _as_dict_list(drug.get("drug_indications"))
+      or _as_dict_list(drug.get("indications"))
+      or _as_dict_list(mol.get("indications"))
   )
   return mechanisms, indications
 
@@ -281,6 +315,16 @@ def build_dashboard_payload(
 ) -> dict[str, Any]:
   """Build the consolidated dashboard schema payload shared by data.json and #dashboard-data."""
   mechanisms, indications = resolve_clinical_data(compound_data, drug_data)
+  bioactivities = (
+      _as_dict_list(activity_data.get("activities"))
+      if isinstance(activity_data, dict)
+      else []
+  )
+  similarities = (
+      _as_dict_list(similarity_data.get("molecules"))
+      if isinstance(similarity_data, dict)
+      else []
+  )
   return {
       "metadata": {
           "title": title,
@@ -289,15 +333,15 @@ def build_dashboard_payload(
           "skill_version": SKILL_VERSION,
           "disclaimer": disclaimer,
       },
-      "query_context": query_context or {},
-      "molecule": compound_data,
+      "query_context": query_context if isinstance(query_context, dict) else {},
+      "molecule": compound_data if isinstance(compound_data, dict) else None,
       "structures": {
           "has_3d": has_3d_sdf(sdf_content),
           "sdf": sdf_content or "",
           "svg": svg_content or "",
       },
-      "bioactivities": activity_data.get("activities", []) if activity_data else [],
+      "bioactivities": bioactivities,
       "mechanisms": mechanisms,
       "indications": indications,
-      "similarities": similarity_data.get("molecules", []) if similarity_data else [],
+      "similarities": similarities,
   }

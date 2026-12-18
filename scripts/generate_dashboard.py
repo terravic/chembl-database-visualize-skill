@@ -42,6 +42,7 @@ from _common import (
     non_empty_str,
     parse_clinical_phase,
     resolve_clinical_data,
+    sanitize_json_payload,
     to_relative_path,
     write_text_file,
 )
@@ -148,6 +149,7 @@ def _render_timeline_nodes(curr_phase: int, first_approval: Any) -> str:
 
 
 def _render_mechanism_rows(mechanisms: list[dict[str, Any]]) -> str:
+  valid = [m for m in (mechanisms if isinstance(mechanisms, (list, tuple)) else ()) if isinstance(m, dict)]
   rows = [
       f"""
         <tr class="table-row">
@@ -157,12 +159,13 @@ def _render_mechanism_rows(mechanisms: list[dict[str, Any]]) -> str:
           <td class="cell-mono mono-secondary">{html.escape(str(mech.get("target_chembl_id") or "-"))}</td>
         </tr>
         """
-      for mech in mechanisms[:_MAX_CLINICAL_ROWS]
+      for mech in valid[:_MAX_CLINICAL_ROWS]
   ]
   return "".join(rows) if rows else '<tr><td colspan="4" class="empty-table-cell">No mechanism annotations recorded</td></tr>'
 
 
 def _render_indication_rows(indications: list[dict[str, Any]]) -> str:
+  valid = [i for i in (indications if isinstance(indications, (list, tuple)) else ()) if isinstance(i, dict)]
   rows = [
       f"""
         <tr class="table-row">
@@ -171,7 +174,7 @@ def _render_indication_rows(indications: list[dict[str, Any]]) -> str:
           <td class="cell-mono" style="color:{COLOR_EMERALD};font-weight:600">{html.escape(format_phase_label(ind.get("max_phase_for_ind"), default="Clinical"))}</td>
         </tr>
         """
-      for ind in indications[:_MAX_CLINICAL_ROWS]
+      for ind in valid[:_MAX_CLINICAL_ROWS]
   ]
   return "".join(rows) if rows else '<tr><td colspan="3" class="empty-table-cell">No clinical indications recorded</td></tr>'
 
@@ -263,7 +266,7 @@ def render_relationship_node_map_section() -> str:
       <button type="button" onclick="zoomNetwork(0.8)" class="btn-control" title="Zoom Out Node Map">Zoom Out</button>
       <button type="button" onclick="resetPhysicsPositions()" class="btn-control" title="Reset Node Map View">Reset View</button>
       <button type="button" onclick="perturbPhysicsGraph()" class="btn-control">Perturb</button>
-      <button type="button" id="physics-toggle-btn" onclick="togglePhysicsSimulation()" class="btn-control">Pause</button>
+      <button type="button" id="physics-toggle-btn" aria-pressed="false" onclick="togglePhysicsSimulation()" class="btn-control">Pause</button>
     </div>
   </div>
 
@@ -329,7 +332,7 @@ def build_full_dashboard(
       similarity_data=similarity_data,
   )
   json_str = (
-      json.dumps(embedded_payload, separators=(",", ":"))
+      json.dumps(sanitize_json_payload(embedded_payload), separators=(",", ":"), allow_nan=False)
       .replace("<", "\\u003c")
       .replace(">", "\\u003e")
       .replace("&", "\\u0026")
@@ -343,17 +346,18 @@ def build_full_dashboard(
   else:
     safe_sdf = raw_sdf
 
-  ctx = query_context or {}
-  q_type = ctx.get("type") or ("Compound Lookup" if compound_data else "Analytics Query")
-  q_val = ctx.get("value") or (compound_data or {}).get("molecule_chembl_id") or title
+  ctx = query_context if isinstance(query_context, dict) else {}
+  safe_title = str(title)
+  q_type = str(ctx.get("type") or ("Compound Lookup" if compound_data else "Analytics Query"))
+  q_val = ctx.get("value") or (compound_data.get("molecule_chembl_id") if isinstance(compound_data, dict) else None) or safe_title
 
   return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <meta name="description" content="Interactive ChEMBL molecular structure, bioactivity potency, and chemical similarity analytics dashboard for {html.escape(title)}."/>
-  <title>{html.escape(title)} - ChEMBL Analytics</title>
+  <meta name="description" content="Interactive ChEMBL molecular structure, bioactivity potency, and chemical similarity analytics dashboard for {html.escape(safe_title)}."/>
+  <title>{html.escape(safe_title)} - ChEMBL Analytics</title>
 
   <script>
 {_THEME_INIT_JS}  </script>
@@ -370,7 +374,7 @@ def build_full_dashboard(
   <header class="app-header">
     <div class="header-inner">
       <div class="brand-hierarchy">
-        <h1 class="page-title">{html.escape(title)}</h1>
+        <h1 class="page-title">{html.escape(safe_title)}</h1>
         <span class="query-tag">{html.escape(q_type)}: {html.escape(str(q_val))} &middot; {_CHEMBL_DISPLAY_RELEASE}</span>
       </div>
       <div class="header-controls">
@@ -664,6 +668,11 @@ _DASHBOARD_CSS = r"""    /* ====================================================
     .btn-control:hover {
       border-color: var(--viz-teal);
       color: var(--viz-teal);
+    }
+
+    .btn-control:focus-visible {
+      outline: 2px solid var(--viz-teal);
+      outline-offset: 1px;
     }
 
     .btn-control.active {
@@ -1171,6 +1180,11 @@ _DASHBOARD_CSS = r"""    /* ====================================================
       border-color: var(--viz-teal);
     }
 
+    .input-filter:focus-visible {
+      outline: 2px solid var(--viz-teal);
+      outline-offset: 1px;
+    }
+
     .filter-controls-bar {
       display: flex;
       align-items: center;
@@ -1461,8 +1475,14 @@ _DASHBOARD_JS = r"""    // =====================================================
       const a = document.createElement('a');
       a.href = url;
       a.download = 'chembl_dashboard_data.json';
+      if (document.body && typeof document.body.appendChild === 'function') {
+        document.body.appendChild(a);
+      }
       a.click();
-      URL.revokeObjectURL(url);
+      if (a.parentNode && typeof a.parentNode.removeChild === 'function') {
+        a.parentNode.removeChild(a);
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     // =========================================================================
@@ -1543,6 +1563,7 @@ _DASHBOARD_JS = r"""    // =====================================================
         }, { passive: false });
 
         container.addEventListener('mousedown', e => {
+          if (e.button !== undefined && e.button !== 0) return;
           activePanTarget = target;
           panStartX = e.clientX;
           panStartY = e.clientY;
@@ -1570,6 +1591,9 @@ _DASHBOARD_JS = r"""    // =====================================================
       });
 
       window.addEventListener('mouseup', () => {
+        activePanTarget = null;
+      });
+      window.addEventListener('blur', () => {
         activePanTarget = null;
       });
     }
@@ -1690,10 +1714,16 @@ _DASHBOARD_JS = r"""    // =====================================================
       for (let i = 1; i <= numBonds; i++) {
         const line = lines[countsLineIdx + numAtoms + i];
         if (!line) break;
-        const a1 = (parseInt(line.substring(0, 3).trim(), 10) || 1) - 1;
-        const a2 = (parseInt(line.substring(3, 6).trim(), 10) || 1) - 1;
+        const a1Raw = parseInt(line.substring(0, 3).trim(), 10);
+        const a2Raw = parseInt(line.substring(3, 6).trim(), 10);
         const order = parseInt(line.substring(6, 9).trim(), 10) || 1;
-        bonds.push({ a1, a2, order });
+        if (
+          Number.isInteger(a1Raw) && Number.isInteger(a2Raw) &&
+          a1Raw >= 1 && a2Raw >= 1 &&
+          a1Raw <= atoms.length && a2Raw <= atoms.length
+        ) {
+          bonds.push({ a1: a1Raw - 1, a2: a2Raw - 1, order });
+        }
       }
       return { atoms, bonds };
     }
@@ -1780,6 +1810,13 @@ _DASHBOARD_JS = r"""    // =====================================================
 
     function init3DViewer() {
       stopSpin3D();
+      isSpinning3D = false;
+      const spinBtn = document.getElementById('spin-toggle-btn');
+      if (spinBtn) {
+        spinBtn.textContent = 'Auto-Spin';
+        spinBtn.classList.remove('active');
+        spinBtn.setAttribute('aria-pressed', 'false');
+      }
       const container = document.getElementById('mol-3d-viewer');
       if (!container) return;
 
@@ -1790,6 +1827,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       state3D.bonds = parsed.bonds;
 
       if (state3D.atoms.length === 0) {
+        draw3DConformer = null;
         container.setAttribute('data-has-3d', 'false');
         container.innerHTML = '<div class="empty-state">3D conformer coordinates unavailable</div>';
         return;
@@ -1812,6 +1850,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       }
 
       container.innerHTML = '';
+      container.setAttribute('data-has-3d', 'true');
       container.setAttribute('data-zoom', String(state3D.zoom));
       container.setAttribute('data-style', state3D.style);
 
@@ -1828,6 +1867,7 @@ _DASHBOARD_JS = r"""    // =====================================================
 
       isDragging3D = false;
       svgEl.addEventListener('mousedown', e => {
+        if (e.button !== undefined && e.button !== 0) return;
         isDragging3D = true;
         last3DX = e.clientX;
         last3DY = e.clientY;
@@ -1840,6 +1880,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       if (!listeners3DBound) {
         listeners3DBound = true;
         window.addEventListener('mouseup', () => { isDragging3D = false; });
+        window.addEventListener('blur', () => { isDragging3D = false; });
         window.addEventListener('mousemove', e => {
           if (!isDragging3D) return;
           state3D.rotY += (e.clientX - last3DX) * 0.014;
@@ -1850,7 +1891,9 @@ _DASHBOARD_JS = r"""    // =====================================================
             drag3DFramePending = true;
             requestAnimationFrame(() => {
               drag3DFramePending = false;
-              draw3DConformer();
+              if (typeof draw3DConformer === 'function') {
+                draw3DConformer();
+              }
             });
           }
         });
@@ -1884,6 +1927,11 @@ _DASHBOARD_JS = r"""    // =====================================================
     }
 
     function toggleSpin3D() {
+      if (typeof draw3DConformer !== 'function') {
+        isSpinning3D = false;
+        stopSpin3D();
+        return;
+      }
       const btn = document.getElementById('spin-toggle-btn');
       isSpinning3D = !isSpinning3D;
       if (isSpinning3D && spinTimer3D === null) {
@@ -1899,6 +1947,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       if (btn) {
         btn.textContent = isSpinning3D ? 'Pause Spin' : 'Auto-Spin';
         btn.classList.toggle('active', isSpinning3D);
+        btn.setAttribute('aria-pressed', isSpinning3D ? 'true' : 'false');
       }
     }
 
@@ -1912,6 +1961,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       if (btn) {
         btn.textContent = 'Auto-Spin';
         btn.classList.remove('active');
+        btn.setAttribute('aria-pressed', 'false');
       }
       const container = document.getElementById('mol-3d-viewer');
       if (container) container.setAttribute('data-zoom', '1');
@@ -1928,6 +1978,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       highlightFGActive = !highlightFGActive;
       if (btn) {
         btn.textContent = highlightFGActive ? 'Hide Highlights' : 'Show Highlights';
+        btn.setAttribute('aria-pressed', highlightFGActive ? 'true' : 'false');
       }
       const targetOpacity = highlightFGActive ? '1' : '0';
       targets.forEach(el => {
@@ -1941,7 +1992,7 @@ _DASHBOARD_JS = r"""    // =====================================================
     function getActivityFilterRows() {
       if (activityRowCache) return activityRowCache;
       const rows = Array.from(
-        document.querySelectorAll('#activity-table tbody tr'),
+        document.querySelectorAll('#activity-table tbody tr.table-row'),
         el => ({ el, text: (el.textContent || '').toLowerCase() })
       );
       if (rows.length > 0) activityRowCache = rows;
@@ -2069,12 +2120,15 @@ _DASHBOARD_JS = r"""    // =====================================================
     }
 
     function buildNetworkGraph(rawData, cx, cy) {
-      const mol = rawData.molecule || {};
-      const analogs = Array.isArray(rawData.similarities) ? rawData.similarities : [];
-      const centerId = mol.molecule_chembl_id || (analogs.length > 0 ? analogs[0].molecule_chembl_id : '');
-      const centerName = mol.pref_name || (analogs.length > 0 ? (analogs[0].pref_name || centerId) : 'Query Compound');
+      const mol = (rawData && typeof rawData.molecule === 'object' && rawData.molecule) ? rawData.molecule : {};
+      const analogs = Array.isArray(rawData?.similarities)
+        ? rawData.similarities.filter(a => a && typeof a === 'object' && a.molecule_chembl_id)
+        : [];
+      const firstAnalog = analogs.length > 0 ? analogs[0] : null;
+      const centerId = mol.molecule_chembl_id || (firstAnalog ? firstAnalog.molecule_chembl_id : '');
+      const centerName = mol.pref_name || (firstAnalog ? (firstAnalog.pref_name || centerId) : 'Query Compound');
 
-      if (!centerId && analogs.length === 0) {
+      if (!centerId) {
         return { nodes: [], links: [] };
       }
 
@@ -2097,9 +2151,13 @@ _DASHBOARD_JS = r"""    // =====================================================
       const graphNodes = [centerNode];
       const graphLinks = [];
 
-      const finalAnalogs = analogs.filter(a => a && a.molecule_chembl_id && a.molecule_chembl_id !== centerId);
+      const finalAnalogs = analogs.filter(a => a.molecule_chembl_id !== centerId);
       finalAnalogs.forEach((an, i) => {
-        const sim = parseFloat(an.similarity || 85.0);
+        const rawSim = an.similarity;
+        const parsedSim = (rawSim !== null && rawSim !== undefined && rawSim !== '' && typeof rawSim !== 'boolean')
+          ? Number(rawSim)
+          : NaN;
+        const sim = Number.isFinite(parsedSim) ? Math.max(0, Math.min(100, parsedSim)) : 85.0;
         const angle = (i / finalAnalogs.length) * 2 * Math.PI;
         const dist = 82 + (100 - sim) * 2.8;
         const { color, edgeRgba } = getAnalogStyle(sim);
@@ -2128,8 +2186,8 @@ _DASHBOARD_JS = r"""    // =====================================================
           source: centerNode,
           target: nodeObj,
           targetDist: dist,
-          strength: 0.04 * (sim / 100),
-          strokeWidth: Math.max(1.5, (sim || 75) / 34).toFixed(1)
+          strength: 0.04 * (Math.max(10, sim) / 100),
+          strokeWidth: Math.max(1.5, sim / 34).toFixed(1)
         });
       });
 
@@ -2220,8 +2278,9 @@ _DASHBOARD_JS = r"""    // =====================================================
 
     function clientToGraphCoords(clientX, clientY) {
       if (!networkViewportRect) refreshNetworkViewportRect();
-      const rawX = clientX - networkViewportRect.left;
-      const rawY = clientY - networkViewportRect.top;
+      const rect = networkViewportRect || { left: 0, top: 0 };
+      const rawX = clientX - rect.left;
+      const rawY = clientY - rect.top;
       const halfW = networkWidth / 2;
       const halfH = networkHeight / 2;
       return {
@@ -2288,6 +2347,7 @@ _DASHBOARD_JS = r"""    // =====================================================
         // Invalidate cached rect lazily on scroll instead of forcing layout every scroll tick.
         window.addEventListener('scroll', () => { networkViewportRect = null; }, { passive: true });
         window.addEventListener('mouseup', () => { draggedNode = null; });
+        window.addEventListener('blur', () => { draggedNode = null; });
       }
 
       let rawData = {};
@@ -2300,6 +2360,12 @@ _DASHBOARD_JS = r"""    // =====================================================
       links = graph.links;
 
       if (nodes.length === 0) {
+        if (physicsAnimId) {
+          cancelAnimationFrame(physicsAnimId);
+          physicsAnimId = null;
+        }
+        renderPhysicsNetwork = null;
+        if (tooltip) tooltip.classList.add('hidden');
         viewport.innerHTML = `<text x="${networkWidth / 2}" y="${networkHeight / 2}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="11" fill="var(--text-secondary)">No structural similarity network available</text>`;
         return;
       }
@@ -2307,11 +2373,15 @@ _DASHBOARD_JS = r"""    // =====================================================
       if (!viewport.__physicsBound) {
         viewport.__physicsBound = true;
         viewport.addEventListener('mouseenter', refreshNetworkViewportRect);
+        viewport.addEventListener('mouseleave', () => {
+          if (tooltip) tooltip.classList.add('hidden');
+        });
         viewport.addEventListener('wheel', e => {
           e.preventDefault();
           zoomNetwork(e.deltaY < 0 ? 1.15 : 0.87);
         }, { passive: false });
         viewport.addEventListener('mousedown', e => {
+          if (e.button !== undefined && e.button !== 0) return;
           refreshNetworkViewportRect();
           const pt = clientToGraphCoords(e.clientX, e.clientY);
           mousePos.x = pt.x;
@@ -2358,6 +2428,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       if (btn) {
         btn.textContent = physicsRunning ? 'Pause' : 'Resume';
         btn.classList.toggle('active', !physicsRunning);
+        btn.setAttribute('aria-pressed', !physicsRunning ? 'true' : 'false');
       }
       if (physicsRunning) {
         ensurePhysicsRunning();

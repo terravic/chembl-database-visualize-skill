@@ -237,6 +237,69 @@ class TestChemblApi(unittest.TestCase):
       self.assertEqual(res.get("pref_name"), "ASPIRIN")
       self.assertIn("molecule_properties", res)
 
+  def test_mock_live_validation_parity_and_repeated_filters(self):
+    """Verify --mock enforces the same filter/ids/exclusivity validation as live mode and accumulates --filter."""
+    parser = chembl_api.build_parser()
+
+    # Mutually exclusive --id / --ids / --search and whitespace-only flags fail at parse time
+    for argv in (
+        ["molecule", "--id", "CHEMBL25", "--search", "aspirin", "--output", "out.json", "--mock"],
+        ["molecule", "--id", "CHEMBL25", "--ids", "CHEMBL25;CHEMBL26", "--output", "out.json"],
+        ["molecule", "--id", "   ", "--output", "out.json"],
+        ["molecule", "--search", "   ", "--output", "out.json"],
+        ["image", "--id", "CHEMBL25", "--engine", "   ", "--output", "out.svg"],
+    ):
+      with self.subTest(argv=argv):
+        with self.assertRaises(SystemExit) as ctx:
+          parser.parse_args(argv)
+        self.assertNotEqual(ctx.exception.code, 0)
+
+    # Repeated --filter flags must accumulate rather than overwrite
+    args_multi = parser.parse_args([
+        "activity", "--filter", "target_chembl_id=CHEMBL203",
+        "--filter", "standard_type=IC50", "--output", "out.json",
+    ])
+    self.assertEqual(args_multi.filter, ["target_chembl_id=CHEMBL203", "standard_type=IC50"])
+
+    # --mock must fail closed on malformed --filter and empty --ids just like live mode
+    with tempfile.TemporaryDirectory() as tmpdir:
+      out_path = os.path.join(tmpdir, "out.json")
+      for argv in (
+          ["activity", "--filter", "bad_no_equals", "--output", out_path, "--mock"],
+          ["molecule", "--ids", ";;;", "--output", out_path, "--mock"],
+      ):
+        with self.subTest(mock_invalid=argv):
+          args = parser.parse_args(argv)
+          with self.assertRaises(SystemExit) as ctx:
+            chembl_api.cmd_generic(args)
+          self.assertEqual(ctx.exception.code, 1)
+          self.assertFalse(os.path.exists(out_path))
+
+      # Mock binary downloads must fail closed cleanly when --output is a directory
+      args_img = parser.parse_args(["image", "--id", "CHEMBL25", "--output", tmpdir, "--mock"])
+      with self.assertRaises(SystemExit) as ctx:
+        chembl_api.cmd_image(args_img)
+      self.assertEqual(ctx.exception.code, 1)
+
+  def test_make_request_rejects_non_object_json_and_handles_bom_and_non_string_units(self):
+    """Verify _make_request fails closed on JSON arrays, decodes UTF-8 BOM, and ignores non-string units."""
+    fake_client = mock.MagicMock()
+    fake_client.fetch_json.return_value = [1, 2, 3]
+    with mock.patch.object(chembl_api, "_get_client", return_value=fake_client):
+      res = chembl_api._make_request("https://example.test/list.json")
+    self.assertEqual(res.get("status"), "error")
+
+    # UTF-8 BOM JSON via StandardHttpClient.fetch_json
+    client = chembl_api.StandardHttpClient(chembl_api.BASE_URL, qps=100.0)
+    bom_bytes = "\ufeff{\"status\":\"UP\"}".encode("utf-8")
+    with mock.patch.object(client, "fetch_bytes", return_value=bom_bytes):
+      self.assertEqual(client.fetch_json("https://example.test/status.json"), {"status": "UP"})
+
+    # Non-string standard_units and non-dict root must not crash normalization
+    self.assertEqual(chembl_api._normalize_activity_records(["not-a-dict"]), ["not-a-dict"])
+    norm = chembl_api._normalize_activity_records({"activities": [{"standard_value": 10, "standard_units": 123}]})
+    self.assertIsNone(norm["activities"][0]["normalized_value_nM"])
+
 
 if __name__ == "__main__":
   unittest.main()

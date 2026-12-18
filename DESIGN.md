@@ -28,7 +28,7 @@ The interactive dashboard (`dashboard.html`) implements a structured, high-densi
 
 The dashboard natively supports both light mode and high-contrast dark mode via CSS custom properties and the `html.dark` / `data-theme` root selector.
 
-* **Theme Switcher (`#theme-toggle-btn`):** A single minimalist button in the top application header that switches between light and dark palettes and dynamically updates all 2D/3D viewports and network graphs.
+* **Theme Selector (`#themeSelector`):** A 3-way icon-only segmented control (`#themeBtnLight`, `#themeBtnDark`, `#themeBtnSystem`) in the top application header that switches between Light, Dark, and System color themes and dynamically updates all 2D/3D viewports and network graphs.
 * **Color Tokens:**
   * **Light Mode:**
     * Page Background (`--bg-page`): `#FAFAF9`

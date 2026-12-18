@@ -32,7 +32,7 @@
 - Interactive 2D chemical topology visualization (`#chem-svg-container`) with element-specific color coding (carbonyl/hydroxyl oxygen `#E11D48`, ester oxygen `#D97706`, methyl CH3 `#4F46E5`, aromatic carbon skeleton `#0D9488`), `Zoom In`, `Zoom Out`, `Reset View`, and `Toggle Highlights` controls.
 - Interactive 3D molecular conformer viewer (`Structural Data Diagram`, `#mol-3d-viewer`) parsing embedded SDF atomic coordinates and bond orders with interactive mouse drag rotation, `Zoom In`, `Zoom Out`, `Reset View`, `Auto-Spin` toggle, and synchronized active button highlighting across four rendering styles (`Sticks`, `Ball & Stick`, `Spheres`, and translucent VDW `Surface`).
 - Interactive force-directed relationship graph (`Interactive Relationship Node Map`, `#physics-viewport`) representing query compound (`#4F46E5`) and structural analog nodes (`#059669`, `#0D9488`, `#D97706`) with spring-repulsion simulation, node dragging, hover tooltips, `Zoom In`, `Zoom Out`, `Reset View`, `Perturb`, and `Pause` controls.
-- High-contrast light and dark theme architecture (`#theme-toggle-btn`) with defensive storage access (`safeGetStorage` / `safeSetStorage`) for sandboxed iframe compatibility and synchronized CSS custom property tokens across all surfaces, tables, and viewports.
+- High-contrast light and dark theme architecture (`#themeSelector` 3-way Light / Dark / System selector) with defensive storage access (`safeGetStorage` / `safeSetStorage`) for sandboxed iframe compatibility and synchronized CSS custom property tokens across all surfaces, tables, and viewports.
 - Chemical similarity explorer featuring a high-contrast `Normalized Descriptor Heatmap Matrix` (interpolating Vivid Indigo `#4F46E5` and Vibrant Teal `#0D9488` across Tanimoto similarity, molecular weight, AlogP, TPSA, and HBD/HBA), hairline-divided analog cards, and real-time client-side sliders (`Min Similarity` and `Max MW`) with a `Reset` action.
 - End-to-end unified workflow pipeline (`scripts/run_pipeline.py`) executing compound, target, or SMILES searches, automatically integrating chemical similarity analogs into compound profiles, and compiling standalone `dashboard.html` files using relative workspace paths.
 - Deterministic offline mock mode (`--mock`) utilizing synthetic data without external network egress.
@@ -141,7 +141,7 @@ Agent Harness           run_pipeline.py        chembl_api.py       generate_dash
   - `--similarity <INT>`: Integer threshold between 0 and 100 (default: 85).
   - `--activity_type <STRING>`: Bioactivity filter (e.g., `IC50`, `Ki`, `EC50`, `Kd`).
   - `--limit <INT>`: Upper bound for fetched records (default: 10).
-  - `--normalize`: Boolean flag enforcing conversion to nanomolar units.
+  - `--no_normalize`: Boolean flag disabling default conversion of bioactivity concentrations to nanomolar units.
   - `--mock`: Boolean flag enabling local synthetic execution.
   - `-o / --output_dir <PATH>`: Relative or local destination directory for all generated artifacts.
 
@@ -174,7 +174,7 @@ Agent Harness           run_pipeline.py        chembl_api.py       generate_dash
        - 4-metric summary strip (`Assays Screened`, `Median pIC50`, `Peak Potency`, `Sub-100 nM Hits`), standardized nanomolar pIC50 histogram (`#hist-svg-container`) with `Zoom In`, `Zoom Out`, and `Reset View` controls, and a real-time search-filterable monospace assay table (`#activity-table`) with a `Reset` button.
      - **Chemical Similarity & Descriptor Matrix (`#similarity-section`)**:
        - High-contrast `Normalized Descriptor Heatmap Matrix` and hairline-divided analog cards controlled simultaneously by real-time `Min Similarity` and `Max MW` range sliders and a `Reset` button.
-   - Embeds a single minimalist light/dark theme switcher (`#theme-toggle-btn`) with synchronized CSS token updates across all DOM elements, charts, and 3D viewports.
+   - Embeds a 3-way icon-only Light / Dark / System theme selector (`#themeSelector`) with synchronized CSS token updates across all DOM elements, charts, and 3D viewports.
 
 #### 3.3 Dashboard Design System and Visual Specifications
 - **Typography**: `DM Sans` for UI headers, labels, and navigation; `IBM Plex Mono` for ChEMBL IDs, SMILES, InChIKeys, coordinates, and tabular data.
@@ -217,7 +217,7 @@ The output directory must contain:
 - **Zero PHI/PII Mandate**: All code, test fixtures, and mock files must contain exclusively synthetic or public reference chemistry data. No patient-level or clinical research participant data is permitted.
 - **No Credential Exposure**: The skill must not require, store, or log API keys or internal credentials.
 - **Relative Path Portability**: All CLI summaries, documentation references, and script resolution paths use relative workspace paths rooted at the repository top level.
-- **Bounded Network Egress**: All network traffic is bounded to `https://www.ebi.ac.uk/chembl/api/data` and standard public CDNs (`cdn.jsdelivr.net`, `cdnjs.cloudflare.com`).
+- **Bounded Network Egress**: All network traffic is bounded to `https://www.ebi.ac.uk/chembl/api/data` and standard public font CDN (`cdn.jsdelivr.net`).
 
 #### 4.3 Reliability and Extensibility
 - Dual-engine HTTP support: Automatic fallback to standard library `urllib.request` when `polite-http` is unavailable.

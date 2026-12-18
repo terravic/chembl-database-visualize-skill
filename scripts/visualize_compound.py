@@ -185,6 +185,8 @@ def _sanitize_svg_element(src: ET.Element) -> ET.Element | None:
         continue
     elif attr_local == "font-family":
       val = _NON_THEME_FONT_RE.sub("", val)
+      if _CSS_UNSAFE_RE.search(val):
+        continue
     elif attr_local in _PAINT_REF_ATTRS:
       if _CSS_UNSAFE_RE.search(val) or not _has_safe_css_urls(val):
         continue
@@ -265,7 +267,7 @@ _RO5_VIOLATION_SPECS = (
 
 def evaluate_lipinski(properties: dict[str, Any] | None) -> dict[str, Any]:
   """Evaluate Lipinski Rule of 5 and return metric values and violations."""
-  props = properties or {}
+  props = properties if isinstance(properties, dict) else {}
   values: dict[str, float | int] = {
       "mwt": safe_float(props.get(RO5_THRESHOLDS["mwt"]["field"]), 0.0),
       "alogp": safe_float(props.get(RO5_THRESHOLDS["alogp"]["field"]), 0.0),
@@ -354,7 +356,7 @@ def generate_radar_svg(metrics: dict[str, Any], width: int = 360, height: int = 
   axis_lines = []
   axis_labels = []
 
-  has_violations = metrics.get("violations", 0) > 0
+  has_violations = safe_int(metrics.get("violations"), 0) > 0
   poly_stroke = COLOR_ROSE if has_violations else COLOR_TEAL
   poly_fill = "rgba(225, 29, 72, 0.20)" if has_violations else "rgba(13, 148, 136, 0.22)"
   label_dist = radius + 22.0
@@ -473,8 +475,11 @@ def render_compound_card(
     svg_content: str | None = None,
 ) -> str:
   """Render a flat Bento grid section for the compound with Zoom/Reset controls."""
-  mol = molecule_data or {}
-  props = mol.get("molecule_properties") or mol.get("properties") or {}
+  mol = molecule_data if isinstance(molecule_data, dict) else {}
+  raw_props = mol.get("molecule_properties")
+  if not isinstance(raw_props, dict):
+    raw_props = mol.get("properties")
+  props = raw_props if isinstance(raw_props, dict) else {}
   metrics = evaluate_lipinski(props)
   radar_svg = generate_radar_svg(metrics)
 
@@ -482,7 +487,10 @@ def render_compound_card(
   pref_name = str(mol.get("pref_name") or "Unspecified Compound")
   phase_text = format_phase_label(mol.get("max_phase"))
   formula = str(props.get("full_molformula") or "N/A")
-  structures = mol.get("molecule_structures") or mol.get("structure") or {}
+  raw_structs = mol.get("molecule_structures")
+  if not isinstance(raw_structs, dict):
+    raw_structs = mol.get("structure")
+  structures = raw_structs if isinstance(raw_structs, dict) else {}
   smiles = str(structures.get("canonical_smiles") or "N/A")
   inchi_key = str(structures.get("standard_inchi_key") or "N/A")
 
@@ -519,7 +527,7 @@ def render_compound_card(
           <h3 class="cell-title">2D Chemical Structure</h3>
           <div class="control-group">
             {render_zoom_controls("chem2d")}
-            <button type="button" id="toggle-fg-btn" onclick="toggleFunctionalGroupHighlights()" class="btn-control">Toggle Highlights</button>
+            <button type="button" id="toggle-fg-btn" aria-pressed="true" onclick="toggleFunctionalGroupHighlights()" class="btn-control">Toggle Highlights</button>
           </div>
         </div>
         <div id="chem-svg-container" class="viz-viewport-2d">
@@ -542,7 +550,7 @@ def render_compound_card(
             <button type="button" id="mol3d-zoom-in" onclick="zoom3D(1.25)" class="btn-control" title="Zoom In">Zoom In</button>
             <button type="button" id="mol3d-zoom-out" onclick="zoom3D(0.8)" class="btn-control" title="Zoom Out">Zoom Out</button>
             <button type="button" id="mol3d-reset" onclick="reset3DView()" class="btn-control" title="Reset View">Reset View</button>
-            <button type="button" id="spin-toggle-btn" onclick="toggleSpin3D()" class="btn-control">Auto-Spin</button>
+            <button type="button" id="spin-toggle-btn" aria-pressed="false" onclick="toggleSpin3D()" class="btn-control">Auto-Spin</button>
             <button type="button" id="style-btn-stick" data-style-btn="stick" aria-pressed="false" onclick="setViewerStyle('stick')" class="btn-control">Sticks</button>
             <button type="button" id="style-btn-ballstick" data-style-btn="ballstick" aria-pressed="true" onclick="setViewerStyle('ballstick')" class="btn-control active">Ball &amp; Stick</button>
             <button type="button" id="style-btn-sphere" data-style-btn="sphere" aria-pressed="false" onclick="setViewerStyle('sphere')" class="btn-control">Spheres</button>

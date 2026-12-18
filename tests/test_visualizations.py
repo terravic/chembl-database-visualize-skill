@@ -658,11 +658,42 @@ class TestVisualizations(unittest.TestCase):
     assert.strictEqual(parsedV3000.atoms.length, 2, 'V3000 SDF must parse 2 atoms');
     assert.strictEqual(parsedV3000.bonds.length, 1, 'V3000 SDF must parse 1 bond');
 
-    // Empty SDF must render unavailable state instead of Aspirin fallback
+    // Empty SDF must render unavailable state instead of Aspirin fallback and must not start spin timer
     elements['sdf-data'].textContent = '';
     init3DViewer();
     assert.strictEqual(elements['mol-3d-viewer'].getAttribute('data-has-3d'), 'false');
     assert(elements['mol-3d-viewer'].innerHTML.includes('3D conformer coordinates unavailable'));
+    toggleSpin3D();
+    assert.strictEqual(spinTimer3D, null, 'toggleSpin3D must not start timer when no 3D structure exists');
+
+    // Malformed V2000 bond lines must be skipped rather than fabricating 0-0 self-bonds
+    const badBondV2000 = [
+      'TEST', '', '',
+      '  2  2  0  0  0  0  0  0  0  0999 V2000',
+      '    0.0000    0.0000    0.0000 C   0  0',
+      '    1.2000    0.0000    0.0000 O   0  0',
+      '  1  2  1  0  0  0  0',
+      'BAD  99  1  0  0  0  0',
+      'M  END'
+    ].join('\\n');
+    const parsedBadBond = parseSdfAtomsAndBonds(badBondV2000);
+    assert.strictEqual(parsedBadBond.atoms.length, 2);
+    assert.strictEqual(parsedBadBond.bonds.length, 1);
+
+    // Malformed similarities (null entry, 0 similarity, NaN similarity) must not crash or emit NaN coords
+    elements['dashboard-data'].textContent = JSON.stringify({{
+      molecule: {{ molecule_chembl_id: 'CHEMBL941', pref_name: 'IMATINIB' }},
+      similarities: [
+        null,
+        {{ molecule_chembl_id: 'CHEMBL_ZERO', pref_name: 'ZERO_SIM', similarity: 0 }},
+        {{ molecule_chembl_id: 'CHEMBL_NAN', pref_name: 'BAD_SIM', similarity: 'not-a-number' }}
+      ]
+    }});
+    initPhysicsNetwork();
+    assert(!elements['physics-viewport'].innerHTML.includes('NaN'), 'Physics SVG must never contain NaN coordinates');
+    const zeroNode = nodes.find(n => n.id === 'CHEMBL_ZERO');
+    assert(zeroNode, 'Zero-similarity analog must be rendered');
+    assert.strictEqual(zeroNode.similarity, 0, 'Falsy 0 similarity must not be replaced by 85');
 
     // Empty similarities must NOT fabricate SALICYLIC ACID / CHEMBL25
     elements['dashboard-data'].textContent = JSON.stringify({{ molecule: {{ molecule_chembl_id: 'CHEMBL941', pref_name: 'IMATINIB' }}, similarities: [] }});
@@ -715,16 +746,86 @@ class TestVisualizations(unittest.TestCase):
         js_file = os.path.join(tmpdir, f"script_{idx}.js")
         with open(js_file, "w", encoding="utf-8") as tf:
           tf.write(script_body)
-        check_res = subprocess.run(["node", "--check", js_file], capture_output=True, text=True, check=False)
+        check_res = subprocess.run(
+            ["node", "--check", js_file],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+        )
         self.assertEqual(check_res.returncode, 0, f"JS syntax error in script #{idx}: {check_res.stderr}")
 
       # 2. Execute JS inside the simulated sandboxed DOM
       harness_path = os.path.join(tmpdir, "harness.js")
       with open(harness_path, "w", encoding="utf-8") as hf:
         hf.write(harness_js)
-      run_res = subprocess.run(["node", harness_path], capture_output=True, text=True, check=False)
+      run_res = subprocess.run(
+          ["node", harness_path],
+          capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+      )
       self.assertEqual(run_res.returncode, 0, f"Runtime verification failed:\nSTDOUT: {run_res.stdout}\nSTDERR: {run_res.stderr}")
       self.assertIn("ALL_RUNTIME_ASSERTIONS_PASSED", run_res.stdout)
+
+  def test_malformed_field_shapes_and_strict_json_embedding(self):
+    """Verify non-dict/non-list/non-string field shapes and NaN/Inf floats never crash or emit invalid JSON."""
+    malformed_mol = {
+        "molecule_chembl_id": "CHEMBL_EDGE",
+        "pref_name": "EDGE CASE",
+        "max_phase": "   ",
+        "molecule_properties": ["not-a-dict"],
+        "molecule_structures": "not-a-dict",
+        "mechanisms": [None, "bad", {"mechanism_of_action": "Valid MoA"}],
+        "indications": "not-a-list",
+        "raw_nan": float("nan"),
+        "raw_inf": float("inf"),
+    }
+    malformed_act = {
+        "activities": [
+            {
+                "activity_id": 0,
+                "assay_chembl_id": 12345,
+                "target_pref_name": ["list-target"],
+                "target_organism": 9606,
+                "standard_type": 50,
+                "standard_relation": 1,
+                "standard_value": 10.0,
+                "standard_units": "nM",
+            }
+        ]
+    }
+    malformed_sim = {
+        "molecules": [
+            {
+                "molecule_chembl_id": "CHEMBL_NEG",
+                "pref_name": "NEG SIM",
+                "similarity": -25.0,
+                "molecule_structures": "bad",
+                "molecule_properties": ["bad"],
+            }
+        ]
+    }
+    dash = generate_dashboard.build_full_dashboard(
+        title="Edge Case Test",
+        compound_data=malformed_mol,
+        activity_data=malformed_act,
+        similarity_data=malformed_sim,
+    )
+    self.assertIn("Preclinical", dash)
+    self.assertNotIn("Phase  ", dash)
+    self.assertIn("Valid MoA", dash)
+    self.assertIn("width:0.0%", dash)
+    self.assertIn('aria-label="Filter bioactivity table by target or assay"', dash)
+
+    # Embedded #dashboard-data must be strict RFC 8259 JSON (no bare NaN/Infinity)
+    match = re.search(r'<script id="dashboard-data" type="application/json">(.*?)</script>', dash, re.S)
+    self.assertIsNotNone(match)
+    raw_json = match.group(1)
+    self.assertNotIn("NaN", raw_json)
+    self.assertNotIn("Infinity", raw_json)
+    parsed = json.loads(raw_json)
+    self.assertIsNone(parsed["molecule"]["raw_nan"])
+    self.assertIsNone(parsed["molecule"]["raw_inf"])
+
+    # Non-list top-level arrays must not crash renderers
+    self.assertIn("No bioactivity measurements found", visualize_bioactivity.render_bioactivity_card({"activities": 42}))
+    self.assertIn("No chemical analogs found", visualize_similarity.render_similarity_gallery({"molecules": 42}))
 
   def test_committed_dashboards_have_icon_only_theme_selector(self):
     """Verify all committed dashboard HTML files ship the icon-only 3-way theme selector."""

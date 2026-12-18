@@ -85,26 +85,34 @@ def verify_license_guard() -> None:
     print(f"Warning: Could not persist license guard at {guard_file}: {e}", file=sys.stderr)
 
 
-def run_cmd(args: list[str]) -> tuple[int, str, str]:
+_SUBPROCESS_TIMEOUT_S = 180
+
+
+def run_cmd(args: list[str], *, timeout: int = _SUBPROCESS_TIMEOUT_S) -> tuple[int, str, str]:
   """Execute a subprocess command with UTF-8 pipes and return (code, stdout, stderr)."""
-  env = {**os.environ, "PYTHONUTF8": "1"}
-  proc = subprocess.run(
-      args,
-      capture_output=True,
-      text=True,
-      encoding="utf-8",
-      errors="replace",
-      env=env,
-  )
-  return proc.returncode, proc.stdout, proc.stderr
+  env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+  try:
+    proc = subprocess.run(
+        args,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+  except subprocess.TimeoutExpired as e:
+    out = e.stdout if isinstance(e.stdout, str) else (e.stdout.decode("utf-8", errors="replace") if e.stdout else "")
+    return 124, out, f"Command timed out after {timeout}s"
 
 
 def _load_valid_json(path: str) -> dict[str, Any] | None:
   """Load a JSON object file, returning None if missing, invalid, or an error payload."""
   try:
-    with open(path, "r", encoding="utf-8") as f:
+    with open(path, "r", encoding="utf-8-sig") as f:
       obj = json.load(f)
-  except (OSError, json.JSONDecodeError):
+  except (OSError, json.JSONDecodeError, UnicodeDecodeError):
     return None
   if not isinstance(obj, dict) or obj.get("status") == "error":
     return None
@@ -116,7 +124,7 @@ def _read_optional_text(path: str | None) -> str:
   if not path:
     return ""
   try:
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
       return f.read()
   except OSError:
     return ""
@@ -296,7 +304,9 @@ def _run_molecule_workflow(ctx: _PipelineContext) -> _PipelineArtifacts:
   if mechanisms or indications:
     artifacts.drug_data = {"mechanisms": mechanisms, "drug_indications": indications}
 
-  smiles = (compound_data.get("molecule_structures") or {}).get("canonical_smiles")
+  mol_structs = compound_data.get("molecule_structures")
+  raw_smiles = mol_structs.get("canonical_smiles") if isinstance(mol_structs, dict) else None
+  smiles = raw_smiles.strip() if isinstance(raw_smiles, str) else ""
   if smiles:
     sim_out = os.path.join(ctx.out_dir, "similarity_raw.json")
     similarity_data = ctx.fetch_optional_json(
@@ -369,16 +379,19 @@ def _run_smiles_workflow(ctx: _PipelineContext) -> _PipelineArtifacts:
   artifacts.similarity_data = similarity_data
   artifacts.produced_sim_file = sim_out
 
-  hits = similarity_data.get("molecules") or []
+  raw_hits = similarity_data.get("molecules")
+  hits = raw_hits if isinstance(raw_hits, list) else []
   top_hit = hits[0] if (hits and isinstance(hits[0], dict)) else None
   if top_hit and top_hit.get("molecule_chembl_id"):
-    ref_id = str(top_hit["molecule_chembl_id"])
+    ref_id = str(top_hit["molecule_chembl_id"]).strip()
+    top_structs = top_hit.get("molecule_structures")
+    top_props = top_hit.get("molecule_properties")
     compound_data = {
         "molecule_chembl_id": ref_id,
         "pref_name": top_hit.get("pref_name") or "Top Similarity Hit",
         "max_phase": top_hit.get("max_phase"),
-        "molecule_structures": top_hit.get("molecule_structures") or {"canonical_smiles": query_smiles},
-        "molecule_properties": top_hit.get("molecule_properties") or {},
+        "molecule_structures": top_structs if isinstance(top_structs, dict) else {"canonical_smiles": query_smiles},
+        "molecule_properties": top_props if isinstance(top_props, dict) else {},
     }
     artifacts.produced_sdf, artifacts.produced_svg = _fetch_structure_assets(ctx, ref_id)
   else:
@@ -413,7 +426,8 @@ def _run_search_workflow(ctx: _PipelineContext) -> _PipelineArtifacts:
       f"molecules for {search_query!r}",
   )
 
-  molecules = raw_search.get("molecules") or []
+  raw_molecules = raw_search.get("molecules")
+  molecules = raw_molecules if isinstance(raw_molecules, list) else []
   if not molecules or not isinstance(molecules[0], dict):
     return artifacts
 
@@ -514,7 +528,8 @@ def _print_summary(
   print("================================================================================")
   print(f"Title:        {artifacts.dashboard_title}")
   if artifacts.compound_data:
-    props = artifacts.compound_data.get("molecule_properties") or {}
+    raw_props = artifacts.compound_data.get("molecule_properties")
+    props = raw_props if isinstance(raw_props, dict) else {}
     name = artifacts.compound_data.get("pref_name") or "N/A"
     cid = artifacts.compound_data.get("molecule_chembl_id") or "N/A"
     print(f"Compound:     {name} ({cid})")
@@ -525,11 +540,13 @@ def _print_summary(
     )
     print(f"Lipinski Ro5: {_format_ro5_summary(props)}")
   if artifacts.activity_data:
-    acts = artifacts.activity_data.get("activities") or []
+    raw_acts = artifacts.activity_data.get("activities")
+    acts = raw_acts if isinstance(raw_acts, list) else []
     norm_note = "(normalization disabled)" if args.no_normalize else "normalized to standard nM"
     print(f"Bioactivity:  {len(acts)} records {norm_note}")
   if artifacts.similarity_data:
-    mols = artifacts.similarity_data.get("molecules") or []
+    raw_mols = artifacts.similarity_data.get("molecules")
+    mols = raw_mols if isinstance(raw_mols, list) else []
     print(f"Analogs:      {len(mols)} chemical analogs identified")
 
   print("Artifacts:")
@@ -574,6 +591,8 @@ def main() -> None:
   verify_license_guard()
 
   out_dir = os.path.abspath(args.output_dir)
+  if os.path.exists(out_dir) and not os.path.isdir(out_dir):
+    parser.error(f"--output_dir exists and is not a directory: {args.output_dir!r}")
   os.makedirs(out_dir, exist_ok=True)
 
   ws_root = os.path.abspath(get_workspace_root())
@@ -602,11 +621,15 @@ def main() -> None:
   _write_consolidated_data(artifacts, data_file)
   _compile_dashboard(artifacts, gen_script, out_dir, dashboard_file)
 
-  # Fail closed on artifact copy error.
+  # Fail closed on artifact copy error; skip when source and destination alias the same file.
   artifact_dashboard: str | None = None
   if args.artifact_dir:
     artifact_dashboard = os.path.join(os.path.abspath(args.artifact_dir), "dashboard.html")
-    if os.path.abspath(dashboard_file) != os.path.abspath(artifact_dashboard):
+    same_dest = (
+        os.path.exists(artifact_dashboard)
+        and os.path.samefile(dashboard_file, artifact_dashboard)
+    )
+    if not same_dest:
       shutil.copyfile(dashboard_file, artifact_dashboard)
 
   _print_summary(artifacts, args, ws_root, dashboard_file, artifact_dashboard, data_file)

@@ -92,10 +92,12 @@ def _extract_analog(mol: dict[str, Any], idx: int) -> _AnalogView:
   cid = str(mol.get("molecule_chembl_id") or f"ANALOG_{idx + 1}")
   name = str(mol.get("pref_name") or "Unspecified Analog")
   sim = safe_float(mol.get("similarity"), 0.0)
-  structures = mol.get("molecule_structures") or {}
+  raw_structures = mol.get("molecule_structures")
+  structures = raw_structures if isinstance(raw_structures, dict) else {}
   smiles = str(structures.get("canonical_smiles") or "")
   inchi_key = str(structures.get("standard_inchi_key") or "")
-  props = mol.get("molecule_properties") or {}
+  raw_props = mol.get("molecule_properties")
+  props = raw_props if isinstance(raw_props, dict) else {}
   return _AnalogView(
       esc_cid=html.escape(cid),
       esc_name=html.escape(name),
@@ -141,7 +143,7 @@ def _render_analog_card(analog: _AnalogView) -> str:
             </div>
             <h4 class="analog-name" title="{analog.esc_name}">{analog.esc_name}</h4>
             <div class="sim-bar-track">
-              <div class="sim-bar-fill" style="width:{min(100.0, analog.sim):.1f}%;background-color:{analog.bar_color}"></div>
+              <div class="sim-bar-fill" style="width:{max(0.0, min(100.0, analog.sim)):.1f}%;background-color:{analog.bar_color}"></div>
             </div>
             <div class="analog-smiles" title="{analog.esc_smiles}">
               {analog.esc_smiles if analog.smiles else "Structure coordinates unavailable"}
@@ -171,7 +173,9 @@ def _render_analog_card(analog: _AnalogView) -> str:
 
 def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
   """Render high-contrast similarity heatmap matrix and flat Bento analog grid."""
-  raw_molecules = (similarity_data or {}).get("molecules") or ()
+  raw_molecules = similarity_data.get("molecules") if isinstance(similarity_data, dict) else ()
+  if not isinstance(raw_molecules, (list, tuple)):
+    raw_molecules = ()
 
   cards = []
   heatmap_rows = []
