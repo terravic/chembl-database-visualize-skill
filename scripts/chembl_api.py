@@ -39,12 +39,11 @@ from _common import (
     CHEMBL_RELEASE,
     RateLimiter,
     SKILL_VERSION,
-    UNIT_CONVERSION_TO_NM,
     configure_stdio,
-    get_project_root,
     int_range,
     non_empty_str,
     normalize_value_to_nm,
+    read_bundled_fixture_bytes,
     to_relative_path,
     write_bytes_file,
     write_json_file,
@@ -175,21 +174,10 @@ def _get_client() -> Any:
 
 def _load_sample_fixture(filename: str) -> Any:
   """Load a synthetic fixture file from sample_data/ or assets/."""
-  root = get_project_root()
-  candidates = (
-      os.path.join(root, "sample_data", filename),
-      os.path.join(root, "assets", filename),
-  )
-  for path in candidates:
-    try:
-      if filename.endswith(".json"):
-        with open(path, "r", encoding="utf-8-sig") as f:
-          return json.load(f)
-      with open(path, "rb") as f:
-        return f.read()
-    except FileNotFoundError:
-      continue
-  return None
+  raw = read_bundled_fixture_bytes(filename)
+  if raw is None:
+    return None
+  return json.loads(raw.decode("utf-8-sig")) if filename.endswith(".json") else raw
 
 
 def _fail_error(result: dict[str, Any]) -> None:
@@ -576,6 +564,18 @@ def _emit_binary_result(result: dict[str, Any]) -> None:
   print(json.dumps(result, indent=2))
 
 
+def _write_mock_binary(output_path: str, content: bytes, label: str) -> dict[str, Any]:
+  """Write mock binary payload to output_path, returning a structured error dict on failure."""
+  try:
+    return _write_binary_file(
+        output_path,
+        content,
+        f"Saved mock {label} to {to_relative_path(output_path)}",
+    )
+  except (OSError, ValueError) as e:
+    return {"status": "error", "message": f"Download failed: {e}"}
+
+
 def cmd_image(args: argparse.Namespace) -> None:
   """Download compound 2D structure image."""
   clean_id = args.id.strip()
@@ -586,14 +586,7 @@ def cmd_image(args: argparse.Namespace) -> None:
           _load_sample_fixture("structure_fallback.svg")
           or b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='50'>Structure</text></svg>"
       )
-    try:
-      result = _write_binary_file(
-          args.output,
-          fixture_bytes,
-          f"Saved mock image to {to_relative_path(args.output)}",
-      )
-    except (OSError, ValueError) as e:
-      result = {"status": "error", "message": f"Download failed: {e}"}
+    result = _write_mock_binary(args.output, fixture_bytes, "image")
   else:
     encoded_id = urllib.parse.quote(clean_id, safe="")
     params: list[tuple[str, Any]] = []
@@ -620,14 +613,7 @@ def cmd_molecule_download(args: argparse.Namespace) -> None:
     fixture_bytes = _load_sample_fixture("chembl25_aspirin.sdf") if chembl_id.upper() == "CHEMBL25" else None
     if not fixture_bytes:
       fixture_bytes = f"{chembl_id}\nMock 3D\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n$$$$\n".encode("utf-8")
-    try:
-      result = _write_binary_file(
-          args.output,
-          fixture_bytes,
-          f"Saved mock {fmt.upper()} to {to_relative_path(args.output)}",
-      )
-    except (OSError, ValueError) as e:
-      result = {"status": "error", "message": f"Download failed: {e}"}
+    result = _write_mock_binary(args.output, fixture_bytes, fmt.upper())
   else:
     encoded_id = urllib.parse.quote(chembl_id, safe="")
     url = f"{BASE_URL}/molecule/{encoded_id}.{fmt}"

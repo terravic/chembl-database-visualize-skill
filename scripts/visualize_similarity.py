@@ -34,6 +34,7 @@ from _common import (
     COLOR_TEAL,
     configure_stdio,
     format_phase_label,
+    iter_dicts,
     load_json_object_cli,
     non_empty_str,
     safe_float,
@@ -173,17 +174,13 @@ def _render_analog_card(analog: _AnalogView) -> str:
 
 def render_similarity_gallery(similarity_data: dict[str, Any]) -> str:
   """Render high-contrast similarity heatmap matrix and flat Bento analog grid."""
-  raw_molecules = similarity_data.get("molecules") if isinstance(similarity_data, dict) else ()
-  if not isinstance(raw_molecules, (list, tuple)):
-    raw_molecules = ()
+  raw_molecules = similarity_data.get("molecules") if isinstance(similarity_data, dict) else None
 
   cards = []
   heatmap_rows = []
   max_observed_mwt = 800.0
 
-  for mol in raw_molecules:
-    if not isinstance(mol, dict):
-      continue
+  for mol in iter_dicts(raw_molecules):
     analog = _extract_analog(mol, len(cards))
     max_observed_mwt = max(max_observed_mwt, analog.mwt)
     heatmap_rows.append(_render_heatmap_row(analog))

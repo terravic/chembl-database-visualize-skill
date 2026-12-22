@@ -24,7 +24,6 @@ from __future__ import annotations
 import argparse
 import html
 import math
-import os
 import re
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -37,8 +36,8 @@ from _common import (
     COLOR_TEAL,
     configure_stdio,
     format_phase_label,
-    get_project_root,
     has_3d_sdf,
+    iter_bundled_fixture_bytes,
     load_json_object_cli,
     load_text_file_cli,
     non_empty_str,
@@ -256,6 +255,7 @@ RO5_THRESHOLDS = {
     "psa": {"name": "TPSA (A^2)", "max": 140.0, "scale_max": 200.0, "field": "psa"},
 }
 
+
 # (key, violation_prefix, value_fmt, limit_fmt, limit_suffix)
 _RO5_VIOLATION_SPECS = (
     ("mwt", "MW", ".1f", ".0f", " Da"),
@@ -403,16 +403,12 @@ def generate_radar_svg(metrics: dict[str, Any], width: int = 360, height: int = 
 
 def _load_aspirin_fallback_svg() -> str | None:
   """Load bundled Aspirin 2D SVG fixture when available."""
-  ws_root = get_project_root()
-  for subdir in ("assets", "sample_data"):
-    candidate = os.path.join(ws_root, subdir, "chembl25_aspirin.svg")
-    try:
-      with open(candidate, "r", encoding="utf-8") as f:
-        content = f.read()
-    except OSError:
-      continue
+  for raw in iter_bundled_fixture_bytes("chembl25_aspirin.svg", subdirs=("assets", "sample_data")):
+    content = raw.decode("utf-8-sig", errors="replace")
     if _SVG_TAG_RE.search(content):
-      return sanitize_svg(content)
+      sanitized = sanitize_svg(content)
+      if _SVG_TAG_RE.search(sanitized):
+        return sanitized
   return None
 
 

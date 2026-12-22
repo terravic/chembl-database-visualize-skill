@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "scripts"))
@@ -105,7 +106,7 @@ class TestVisualizations(unittest.TestCase):
     )
 
   def test_lipinski_evaluation_compliant(self):
-    """Verify Ro5 compliance scoring for drug-like molecule."""
+    """Verify Ro5 compliance scoring and return contract for drug-like molecule."""
     props = {
         "full_mwt": 180.16,
         "alogp": 1.31,
@@ -116,10 +117,18 @@ class TestVisualizations(unittest.TestCase):
     }
     metrics = visualize_compound.evaluate_lipinski(props)
     self.assertEqual(metrics["violations"], 0)
+    self.assertEqual(metrics["violation_details"], [])
     self.assertIn("Compliant", metrics["badge"])
+    self.assertEqual(metrics["badge_class"], "status-normal")
 
   def test_lipinski_evaluation_violations(self):
-    """Verify Ro5 violation counting."""
+    """Verify Ro5 violation counting, details, and badge classes."""
+    moderate = visualize_compound.evaluate_lipinski({"full_mwt": 550.25, "alogp": 2.0, "hbd": 1, "hba": 4})
+    self.assertEqual(moderate["violations"], 1)
+    self.assertEqual(moderate["violation_details"], ["MW 550.2 > 500 Da"])
+    self.assertIn("Moderate", moderate["badge"])
+    self.assertEqual(moderate["badge_class"], "status-warning")
+
     props = {
         "full_mwt": 620.5,  # >500
         "alogp": 6.2,       # >5.0
@@ -128,7 +137,12 @@ class TestVisualizations(unittest.TestCase):
     }
     metrics = visualize_compound.evaluate_lipinski(props)
     self.assertEqual(metrics["violations"], 4)
+    self.assertEqual(
+        metrics["violation_details"],
+        ["MW 620.5 > 500 Da", "AlogP 6.20 > 5.0", "HBD 6 > 5", "HBA 12 > 10"],
+    )
     self.assertIn("High Violation", metrics["badge"])
+    self.assertEqual(metrics["badge_class"], "status-critical")
 
   def test_radar_svg_generation(self):
     """Verify SVG radar chart markup."""
@@ -153,11 +167,11 @@ class TestVisualizations(unittest.TestCase):
     self.assertIsNone(visualize_bioactivity.calculate_pic50(None))
 
   def test_bioactivity_processing(self):
-    """Verify bioactivity binning, unit handling, negative/zero rejection, and NaN safety."""
+    """Verify bioactivity binning, potency tiers, target affinities, unit handling, and NaN safety."""
     acts = [
-        {"standard_value": "10.0", "standard_units": "nM", "standard_type": "IC50"},
-        {"standard_value": "0.5", "standard_units": "\u03bcM", "standard_type": "IC50"},  # 500 nM
-        {"standard_value": "20000.0", "standard_units": "nM", "standard_type": "IC50"},
+        {"standard_value": "10.0", "standard_units": "nM", "standard_type": "IC50", "target_pref_name": "EGFR"},
+        {"standard_value": "0.5", "standard_units": "\u03bcM", "standard_type": "IC50", "target_pref_name": "EGFR"},  # 500 nM
+        {"standard_value": "20000.0", "standard_units": "nM", "standard_type": "IC50", "target_pref_name": "COX-1"},
         {"standard_value": "2.0", "standard_units": "m", "standard_type": "IC50"},        # meters -> Unclassified
         {"standard_value": "50.0", "standard_units": "", "standard_type": "IC50"},        # unitless -> Unclassified
         {"standard_value": "-10.0", "standard_units": "nM", "standard_type": "IC50"},     # <=0 -> Unclassified
@@ -170,6 +184,28 @@ class TestVisualizations(unittest.TestCase):
     self.assertEqual(res["potency_counts"]["high"], 2)
     self.assertEqual(res["potency_counts"]["moderate"], 1)
     self.assertEqual(res["potency_counts"]["weak"], 1)
+    self.assertEqual(
+        [rec["potency_tier"] for rec in res["records"]],
+        [
+            "High (<100 nM)",
+            "Moderate (100-10,000 nM)",
+            "Low (>10,000 nM)",
+            "Unclassified",
+            "Unclassified",
+            "Unclassified",
+            "Unclassified",
+            "High (<100 nM)",
+            "Unclassified",
+        ],
+    )
+    self.assertEqual(
+        res["target_affinities"],
+        {
+            "EGFR": [8.0, 6.3],
+            "COX-1": [4.7],
+            "Unspecified Target": [7.3],
+        },
+    )
     # Histogram must not crash on NaN / Inf passed directly
     svg = visualize_bioactivity.generate_histogram_svg([float("nan"), float("inf"), 7.5])
     self.assertIn("<svg", svg)
@@ -179,6 +215,37 @@ class TestVisualizations(unittest.TestCase):
         visualize_bioactivity.generate_histogram_svg(boundary_vals, _presorted_finite=True),
         visualize_bioactivity.generate_histogram_svg(boundary_vals, _presorted_finite=False),
     )
+
+  def test_aspirin_fallback_svg_precedence_and_invalid_first_candidate_fallback(self):
+    """Verify assets/ takes precedence over sample_data/ and non-SVG/empty assets fall back cleanly."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      assets_dir = os.path.join(tmpdir, "assets")
+      sample_dir = os.path.join(tmpdir, "sample_data")
+      os.makedirs(assets_dir)
+      os.makedirs(sample_dir)
+
+      assets_svg = os.path.join(assets_dir, "chembl25_aspirin.svg")
+      sample_svg = os.path.join(sample_dir, "chembl25_aspirin.svg")
+      with open(assets_svg, "w", encoding="utf-8") as f:
+        f.write('<svg xmlns="http://www.w3.org/2000/svg"><title>ASSETS_SVG</title></svg>')
+      with open(sample_svg, "w", encoding="utf-8") as f:
+        f.write('<svg xmlns="http://www.w3.org/2000/svg"><title>SAMPLE_SVG</title></svg>')
+
+      with mock.patch("_common.get_project_root", return_value=tmpdir):
+        # 1. Valid assets/ fixture wins over sample_data/
+        loaded = visualize_compound._load_aspirin_fallback_svg()
+        self.assertIsNotNone(loaded)
+        self.assertIn("ASSETS_SVG", loaded)
+        self.assertNotIn("SAMPLE_SVG", loaded)
+
+        # 2. Empty, non-SVG, or unsafe/malformed assets/ fixture falls back to sample_data/
+        for bad_content in ("", "not-an-svg-file", "<svg/onload=alert(1)></svg>"):
+          with self.subTest(bad_content=bad_content):
+            with open(assets_svg, "w", encoding="utf-8") as f:
+              f.write(bad_content)
+            fallback = visualize_compound._load_aspirin_fallback_svg()
+            self.assertIsNotNone(fallback)
+            self.assertIn("SAMPLE_SVG", fallback)
 
   def test_live_chembl_v34_field_shapes(self):
     """Verify string max_phase='4.0', max_phase=0, None molecule_properties, and float-string hbd."""

@@ -149,7 +149,6 @@ def _render_timeline_nodes(curr_phase: int, first_approval: Any) -> str:
 
 
 def _render_mechanism_rows(mechanisms: list[dict[str, Any]]) -> str:
-  valid = [m for m in (mechanisms if isinstance(mechanisms, (list, tuple)) else ()) if isinstance(m, dict)]
   rows = [
       f"""
         <tr class="table-row">
@@ -159,13 +158,12 @@ def _render_mechanism_rows(mechanisms: list[dict[str, Any]]) -> str:
           <td class="cell-mono mono-secondary">{html.escape(str(mech.get("target_chembl_id") or "-"))}</td>
         </tr>
         """
-      for mech in valid[:_MAX_CLINICAL_ROWS]
+      for mech in mechanisms[:_MAX_CLINICAL_ROWS]
   ]
   return "".join(rows) if rows else '<tr><td colspan="4" class="empty-table-cell">No mechanism annotations recorded</td></tr>'
 
 
 def _render_indication_rows(indications: list[dict[str, Any]]) -> str:
-  valid = [i for i in (indications if isinstance(indications, (list, tuple)) else ()) if isinstance(i, dict)]
   rows = [
       f"""
         <tr class="table-row">
@@ -174,7 +172,7 @@ def _render_indication_rows(indications: list[dict[str, Any]]) -> str:
           <td class="cell-mono" style="color:{COLOR_EMERALD};font-weight:600">{html.escape(format_phase_label(ind.get("max_phase_for_ind"), default="Clinical"))}</td>
         </tr>
         """
-      for ind in valid[:_MAX_CLINICAL_ROWS]
+      for ind in indications[:_MAX_CLINICAL_ROWS]
   ]
   return "".join(rows) if rows else '<tr><td colspan="3" class="empty-table-cell">No clinical indications recorded</td></tr>'
 
@@ -1422,10 +1420,6 @@ _DASHBOARD_JS = r"""    // =====================================================
       return Boolean(mql && mql.matches);
     }
 
-    function updateThemeButtons(mode) {
-      syncToggleButtonGroup(THEME_BTN_SELECTOR, 'data-theme', mode);
-    }
-
     function applyThemeMode(mode, options) {
       const opts = options || {};
       const normalized = normalizeThemeMode(mode);
@@ -1441,7 +1435,7 @@ _DASHBOARD_JS = r"""    // =====================================================
       if (document.body) {
         document.body.classList.toggle('dark', isDark);
       }
-      updateThemeButtons(normalized);
+      syncToggleButtonGroup(THEME_BTN_SELECTOR, 'data-theme', normalized);
     }
 
     (function initTheme() {
@@ -1627,10 +1621,7 @@ _DASHBOARD_JS = r"""    // =====================================================
     let state3D = {
       ...DEFAULT_3D_STATE,
       atoms: [],
-      bonds: [],
-      cx: 0,
-      cy: 0,
-      cz: 0
+      bonds: []
     };
 
     function getElementColor(elem) {
@@ -1835,15 +1826,15 @@ _DASHBOARD_JS = r"""    // =====================================================
 
       let cx = 0, cy = 0, cz = 0;
       for (const a of state3D.atoms) { cx += a.x; cy += a.y; cz += a.z; }
-      state3D.cx = cx / state3D.atoms.length;
-      state3D.cy = cy / state3D.atoms.length;
-      state3D.cz = cz / state3D.atoms.length;
+      cx /= state3D.atoms.length;
+      cy /= state3D.atoms.length;
+      cz /= state3D.atoms.length;
 
       // Pre-center coordinates and cache invariant style attributes once per molecule load.
       for (const a of state3D.atoms) {
-        a.dx = a.x - state3D.cx;
-        a.dy = a.y - state3D.cy;
-        a.dz = a.z - state3D.cz;
+        a.dx = a.x - cx;
+        a.dy = a.y - cy;
+        a.dz = a.z - cz;
         a.color = getElementColor(a.elem);
         a.baseRadius = getAtomBaseRadius(a.elem);
         a.escapedElem = escapeXml(a.elem);
@@ -1899,19 +1890,15 @@ _DASHBOARD_JS = r"""    // =====================================================
         });
       }
 
-      updateStyleButtonHighlight(state3D.style);
+      syncToggleButtonGroup('[data-style-btn]', 'data-style-btn', state3D.style);
       draw3DConformer();
-    }
-
-    function updateStyleButtonHighlight(activeStyle) {
-      syncToggleButtonGroup('[data-style-btn]', 'data-style-btn', activeStyle);
     }
 
     function setViewerStyle(styleType) {
       state3D.style = styleType || DEFAULT_3D_STATE.style;
       const container = document.getElementById('mol-3d-viewer');
       if (container) container.setAttribute('data-style', state3D.style);
-      updateStyleButtonHighlight(state3D.style);
+      syncToggleButtonGroup('[data-style-btn]', 'data-style-btn', state3D.style);
       if (typeof draw3DConformer === 'function') {
         draw3DConformer();
       }
@@ -2078,7 +2065,6 @@ _DASHBOARD_JS = r"""    // =====================================================
     // 5. Interactive Relationship Node Map Engine (Zoom, Drag, Force Sim)
     // =========================================================================
     let renderPhysicsNetwork = null;
-    let stepPhysicsLoop = null;
     let physicsRunning = true;
     let physicsAnimId = null;
     let nodes = [];
@@ -2095,8 +2081,8 @@ _DASHBOARD_JS = r"""    // =====================================================
 
     function ensurePhysicsRunning() {
       settledFrames = 0;
-      if (physicsRunning && !physicsAnimId && typeof stepPhysicsLoop === 'function') {
-        physicsAnimId = requestAnimationFrame(stepPhysicsLoop);
+      if (physicsRunning && !physicsAnimId && typeof renderPhysicsNetwork === 'function') {
+        physicsAnimId = requestAnimationFrame(stepPhysics);
       }
     }
 
@@ -2135,7 +2121,6 @@ _DASHBOARD_JS = r"""    // =====================================================
       const centerNode = {
         id: centerId,
         escapedId: escapeXml(centerId),
-        name: centerName,
         isCenter: true,
         fw: '600',
         fs: '11',
@@ -2145,7 +2130,6 @@ _DASHBOARD_JS = r"""    // =====================================================
         vy: 0,
         radius: 18,
         color: '#4F46E5',
-        edgeRgba: 'rgba(79, 70, 229, 0.45)',
         details: `${centerId} (${centerName}) - Query Compound`
       };
       const graphNodes = [centerNode];
@@ -2165,7 +2149,6 @@ _DASHBOARD_JS = r"""    // =====================================================
         const nodeObj = {
           id: an.molecule_chembl_id,
           escapedId: escapeXml(an.molecule_chembl_id),
-          name: displayName,
           isCenter: false,
           fw: '500',
           fs: '10',
@@ -2308,7 +2291,7 @@ _DASHBOARD_JS = r"""    // =====================================================
     }
 
     function stepPhysics() {
-      if (!physicsRunning) {
+      if (!physicsRunning || typeof renderPhysicsNetwork !== 'function') {
         physicsAnimId = null;
         return;
       }
@@ -2406,7 +2389,6 @@ _DASHBOARD_JS = r"""    // =====================================================
       }
 
       renderPhysicsNetwork = () => renderNetworkSvg(viewport);
-      stepPhysicsLoop = stepPhysics;
       settledFrames = 0;
       renderPhysicsNetwork();
       if (physicsAnimId) cancelAnimationFrame(physicsAnimId);

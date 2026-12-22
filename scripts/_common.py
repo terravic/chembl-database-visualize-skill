@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import datetime
 import json
 import math
 import os
+import re
+import stat
 import sys
 import tempfile
 import time
@@ -105,6 +107,113 @@ def non_empty_str(raw: str) -> str:
 def get_project_root() -> str:
   """Resolve project root directory (parent of scripts/)."""
   return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+_BUNDLED_FIXTURE_SUBDIRS: tuple[str, ...] = ("sample_data", "assets")
+_ALLOWED_FIXTURE_SUBDIRS: frozenset[str] = frozenset(_BUNDLED_FIXTURE_SUBDIRS)
+_FIXTURE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset({
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_FIXTURE_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+_FIXTURE_DIR_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+
+
+def _validate_fixture_name(filename: str) -> None:
+  """Ensure filename is a single plain path component with no traversal, separators, ADS, or DOS device names."""
+  if (
+      not isinstance(filename, str)
+      or not _FIXTURE_NAME_RE.fullmatch(filename)
+      or filename.endswith(".")
+      or filename.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+  ):
+    raise ValueError(f"Invalid fixture filename: {filename!r}")
+
+
+def _open_fixture_fd(root: str, subdir: str, filename: str) -> int | None:
+  """Open a validated fixture inside root/subdir with symlink confinement."""
+  if os.open in os.supports_dir_fd:
+    try:
+      dir_fd = os.open(os.path.join(root, subdir), _FIXTURE_DIR_FLAGS)
+    except OSError:
+      return None
+    try:
+      if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+        return None
+      return os.open(filename, _FIXTURE_OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError:
+      return None
+    finally:
+      os.close(dir_fd)
+
+  base_dir = os.path.realpath(os.path.join(root, subdir))
+  candidate = os.path.realpath(os.path.join(base_dir, filename))
+  try:
+    if candidate == base_dir or os.path.commonpath([base_dir, candidate]) != base_dir:
+      return None
+  except ValueError:
+    return None
+  try:
+    return os.open(candidate, _FIXTURE_OPEN_FLAGS)
+  except OSError:
+    return None
+
+
+def iter_bundled_fixture_bytes(
+    filename: str,
+    subdirs: tuple[str, ...] = _BUNDLED_FIXTURE_SUBDIRS,
+) -> Iterator[bytes]:
+  """Yield raw bytes for a bundled fixture across allowed fixture subdirectories."""
+  _validate_fixture_name(filename)
+  if not isinstance(subdirs, (tuple, list)) or any(
+      not isinstance(s, str) or s not in _ALLOWED_FIXTURE_SUBDIRS for s in subdirs
+  ):
+    raise ValueError(f"Invalid fixture subdirs: {subdirs!r}")
+
+  validated_subdirs = tuple(subdirs)
+
+  def _iter() -> Iterator[bytes]:
+    root = get_project_root()
+    for subdir in validated_subdirs:
+      fd = _open_fixture_fd(root, subdir, filename)
+      if fd is None:
+        continue
+      try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+          continue
+        with os.fdopen(fd, "rb") as f:
+          fd = -1
+          data = f.read()
+      except OSError:
+        continue
+      finally:
+        if fd >= 0:
+          os.close(fd)
+      yield data
+
+  return _iter()
+
+
+def read_bundled_fixture_bytes(
+    filename: str,
+    subdirs: tuple[str, ...] = _BUNDLED_FIXTURE_SUBDIRS,
+) -> bytes | None:
+  """Read a bundled fixture from sample_data/ or assets/, returning None if absent."""
+  return next(iter_bundled_fixture_bytes(filename, subdirs=subdirs), None)
 
 
 def to_relative_path(path: str, root: str | None = None) -> str:
@@ -273,11 +382,18 @@ def has_3d_sdf(sdf_content: str | None) -> bool:
   return bool(sdf_content and ("V2000" in sdf_content or "V3000" in sdf_content))
 
 
+def iter_dicts(value: Any) -> Iterator[dict[str, Any]]:
+  """Yield dict elements from a list/tuple, ignoring non-list inputs and non-dict items."""
+  if not isinstance(value, (list, tuple)):
+    return
+  for item in value:
+    if isinstance(item, dict):
+      yield item
+
+
 def _as_dict_list(value: Any) -> list[dict[str, Any]]:
   """Return dict elements from a list/tuple, or an empty list for non-list inputs."""
-  if not isinstance(value, (list, tuple)):
-    return []
-  return [item for item in value if isinstance(item, dict)]
+  return list(iter_dicts(value))
 
 
 def resolve_clinical_data(

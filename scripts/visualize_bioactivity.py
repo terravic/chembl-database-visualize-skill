@@ -33,6 +33,7 @@ from _common import (
     COLOR_ROSE,
     COLOR_TEAL,
     configure_stdio,
+    iter_dicts,
     load_json_object_cli,
     non_empty_str,
     normalize_value_to_nm,
@@ -96,14 +97,11 @@ def process_activities(raw_activities: list[dict[str, Any]]) -> dict[str, Any]:
   potency_counts = {"high": 0, "moderate": 0, "weak": 0}
   target_affinities: dict[str, list[float]] = {}
 
-  records_in = raw_activities if isinstance(raw_activities, (list, tuple)) else ()
-  for rec in records_in:
-    if not isinstance(rec, dict):
-      continue
+  for rec in iter_dicts(raw_activities):
     std_val = _extract_normalized_nm(rec)
     pic50 = parse_finite_float(rec.get("pchembl_value"))
-    if pic50 is None and std_val is not None and std_val > 0.0:
-      pic50 = round(9.0 - math.log10(std_val), 2)
+    if pic50 is None:
+      pic50 = calculate_pic50(std_val)
 
     tier, bucket = _classify_potency(std_val)
     if bucket is not None:

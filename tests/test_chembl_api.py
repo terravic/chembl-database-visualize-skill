@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -195,6 +196,105 @@ class TestChemblApi(unittest.TestCase):
     root = os.path.abspath(_common.get_project_root())
     sibling = root + "-other" + os.sep + "out.json"
     self.assertEqual(_common.to_relative_path(sibling), sibling)
+
+  def test_bundled_fixture_reader_enforces_filename_and_subdir_allowlists(self):
+    """Verify bundled fixture helpers reject invalid filenames, ADS/trailing-dot names, invalid subdirs, and non-regular files."""
+    invalid_names = (
+        "",
+        ".",
+        "..",
+        ".. ",
+        "/etc/passwd",
+        "../README.md",
+        "sub/file.json",
+        "sub\\file.json",
+        "bad\x00name.json",
+        "C:chembl25_aspirin.json",
+        "chembl25_aspirin.json:stream",
+        ".:$DATA",
+        ":stream",
+        "chembl25_aspirin.json.",
+        "chembl25_aspirin.json\n",
+        ".hidden.json",
+        "CON",
+        "NUL.json",
+        "com1.svg",
+        "LPT9.txt",
+        None,
+    )
+    for bad_name in invalid_names:
+      with self.subTest(bad_name=bad_name):
+        with self.assertRaises(ValueError):
+          _common.read_bundled_fixture_bytes(bad_name)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+          _common.iter_bundled_fixture_bytes(bad_name)  # type: ignore[arg-type]
+
+    for bad_subdirs in (("/etc",), ("../sample_data",), ("scripts",), "assets"):
+      with self.subTest(bad_subdirs=bad_subdirs):
+        with self.assertRaises(ValueError):
+          _common.read_bundled_fixture_bytes("chembl25_aspirin.json", subdirs=bad_subdirs)  # type: ignore[arg-type]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      sample_dir = os.path.join(tmpdir, "sample_data")
+      assets_dir = os.path.join(tmpdir, "assets")
+      os.makedirs(sample_dir)
+      os.makedirs(assets_dir)
+
+      # Subdirectory colliding with fixture name must be skipped cleanly via fstat S_ISREG
+      os.makedirs(os.path.join(sample_dir, "fixture.txt"))
+      with open(os.path.join(assets_dir, "fixture.txt"), "wb") as f:
+        f.write(b"REGULAR_FILE")
+
+      with mock.patch.object(_common, "get_project_root", return_value=tmpdir):
+        self.assertEqual(_common.read_bundled_fixture_bytes("fixture.txt"), b"REGULAR_FILE")
+
+        if hasattr(os, "mkfifo"):
+          fifo_path = os.path.join(sample_dir, "pipe.txt")
+          os.mkfifo(fifo_path)
+          self.assertIsNone(_common.read_bundled_fixture_bytes("pipe.txt", subdirs=("sample_data",)))
+
+  def test_bundled_fixture_reader_symlink_confinement(self):
+    """Verify symlinks escaping fixture directories are blocked while symlinked fixture dirs still work."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+      sample_dir = os.path.join(tmpdir, "sample_data")
+      assets_dir = os.path.join(tmpdir, "assets")
+      outside_dir = os.path.join(tmpdir, "outside")
+      os.makedirs(sample_dir)
+      os.makedirs(assets_dir)
+      os.makedirs(outside_dir)
+
+      secret_path = os.path.join(outside_dir, "secret.txt")
+      with open(secret_path, "wb") as f:
+        f.write(b"TOP_SECRET")
+      with open(os.path.join(assets_dir, "escape.txt"), "wb") as f:
+        f.write(b"SAFE_ASSET")
+
+      linked_root = os.path.join(tmpdir, "linked_root")
+      os.makedirs(linked_root)
+      try:
+        # Symlink inside sample_data escaping outside must be ignored (never read)
+        os.symlink(secret_path, os.path.join(sample_dir, "escape.txt"))
+        # Symlinked fixture directories (like skills/chembl_database_visualize/assets) must still work
+        os.symlink(sample_dir, os.path.join(linked_root, "sample_data"), target_is_directory=True)
+        os.symlink(assets_dir, os.path.join(linked_root, "assets"), target_is_directory=True)
+      except (OSError, NotImplementedError):
+        self.skipTest("symlinks unavailable in this environment")
+
+      with mock.patch.object(_common, "get_project_root", return_value=linked_root):
+        # Verify both native dir_fd mode and non-dir_fd fallback enforce confinement
+        for fallback_only in (False, True):
+          with self.subTest(fallback_only=fallback_only):
+            ctx = (
+                mock.patch.object(os, "supports_dir_fd", set())
+                if fallback_only
+                else contextlib.nullcontext()
+            )
+            with ctx:
+              self.assertEqual(_common.read_bundled_fixture_bytes("escape.txt"), b"SAFE_ASSET")
+              self.assertEqual(
+                  list(_common.iter_bundled_fixture_bytes("escape.txt", subdirs=("sample_data",))),
+                  [],
+              )
 
   def test_mock_search_returns_molecules_list(self):
     """Verify molecule --search --mock returns ChEMBL list shape with molecules key."""

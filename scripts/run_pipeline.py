@@ -136,26 +136,12 @@ def _fail_pipeline(step: str, code: int, stderr: str, stdout: str = "") -> None:
   sys.exit(code if code != 0 else 1)
 
 
-class _RateLimitedApiRunner:
-  """Enforce <= 5.0 QPS spacing across sequential live chembl_api.py subprocesses."""
-
-  def __init__(self, is_mock: bool, min_interval: float = 0.2) -> None:
-    self._is_mock = is_mock
-    # Late-bind time.sleep so tests patching run_pipeline.time.sleep intercept waits.
-    self._limiter = RateLimiter(min_interval, sleep_fn=lambda s: time.sleep(s))
-
-  def run(self, cmd: list[str]) -> tuple[int, str, str]:
-    if not self._is_mock:
-      self._limiter.wait()
-    return run_cmd(cmd)
-
-
 @dataclass(frozen=True)
 class _PipelineContext:
   """Immutable configuration shared across a single pipeline invocation."""
 
   args: argparse.Namespace
-  runner: _RateLimitedApiRunner
+  limiter: RateLimiter
   api_script: str
   out_dir: str
   sdf_file: str
@@ -165,8 +151,12 @@ class _PipelineContext:
   def api_cmd(self, *cmd_args: str) -> list[str]:
     return [sys.executable, self.api_script, *cmd_args, *self.mock_flag]
 
+  def run_api(self, cmd: list[str]) -> tuple[int, str, str]:
+    self.limiter.wait()
+    return run_cmd(cmd)
+
   def fetch_required_json(self, cmd: list[str], out_path: str, step: str) -> dict[str, Any]:
-    code, out, err = self.runner.run(cmd)
+    code, out, err = self.run_api(cmd)
     if code != 0:
       _fail_pipeline(f"fetching {step}", code, err, out)
     payload = _load_valid_json(out_path)
@@ -180,12 +170,25 @@ class _PipelineContext:
       out_path: str,
       warn_label: str | None = None,
   ) -> dict[str, Any] | None:
-    code, _, err = self.runner.run(cmd)
+    code, _, err = self.run_api(cmd)
     if code != 0:
       if warn_label:
         print(f"Warning: {warn_label}: {err.strip()}", file=sys.stderr)
       return None
     return _load_valid_json(out_path)
+
+  def fetch_optional_file(
+      self,
+      cmd: list[str],
+      out_path: str,
+      warn_label: str | None = None,
+  ) -> str | None:
+    code, _, err = self.run_api(cmd)
+    if code == 0 and os.path.isfile(out_path):
+      return out_path
+    if warn_label and code != 0:
+      print(f"Warning: {warn_label}: {err.strip()}", file=sys.stderr)
+    return None
 
 
 @dataclass
@@ -216,15 +219,15 @@ def _build_activity_cmd(
   filters = [f"{filter_key}={filter_val}"]
   if ctx.args.activity_type and ctx.args.activity_type.strip():
     filters.append(f"standard_type={ctx.args.activity_type.strip()}")
-  cmd = [
-      sys.executable, ctx.api_script, "activity",
+  cmd_args = [
+      "activity",
       "--filter", *filters,
       "--limit", str(ctx.args.limit),
       "--output", out_path,
   ]
   if not ctx.args.no_normalize:
-    cmd.append("--normalize")
-  return cmd + list(ctx.mock_flag)
+    cmd_args.append("--normalize")
+  return ctx.api_cmd(*cmd_args)
 
 
 def _fetch_structure_assets(
@@ -234,24 +237,16 @@ def _fetch_structure_assets(
     warn: bool = False,
 ) -> tuple[str | None, str | None]:
   """Download best-effort 3D SDF and 2D SVG assets; biologics or non-3D records may 404."""
-  produced_sdf: str | None = None
-  code_sdf, _, err_sdf = ctx.runner.run(
-      ctx.api_cmd("molecule", "--id", chembl_id, "--dl_format", "sdf", "--output", ctx.sdf_file)
+  produced_sdf = ctx.fetch_optional_file(
+      ctx.api_cmd("molecule", "--id", chembl_id, "--dl_format", "sdf", "--output", ctx.sdf_file),
+      ctx.sdf_file,
+      warn_label=f"3D SDF unavailable for {chembl_id}" if warn else None,
   )
-  if code_sdf == 0 and os.path.isfile(ctx.sdf_file):
-    produced_sdf = ctx.sdf_file
-  elif warn and code_sdf != 0:
-    print(f"Warning: 3D SDF unavailable for {chembl_id}: {err_sdf.strip()}", file=sys.stderr)
-
-  produced_svg: str | None = None
-  code_svg, _, err_svg = ctx.runner.run(
-      ctx.api_cmd("image", "--id", chembl_id, "--output", ctx.svg_file)
+  produced_svg = ctx.fetch_optional_file(
+      ctx.api_cmd("image", "--id", chembl_id, "--output", ctx.svg_file),
+      ctx.svg_file,
+      warn_label=f"2D SVG unavailable for {chembl_id}" if warn else None,
   )
-  if code_svg == 0 and os.path.isfile(ctx.svg_file):
-    produced_svg = ctx.svg_file
-  elif warn and code_svg != 0:
-    print(f"Warning: 2D SVG unavailable for {chembl_id}: {err_svg.strip()}", file=sys.stderr)
-
   return produced_sdf, produced_svg
 
 
@@ -599,7 +594,8 @@ def main() -> None:
   gen_script = os.path.join(ws_root, "scripts", "generate_dashboard.py")
   ctx = _PipelineContext(
       args=args,
-      runner=_RateLimitedApiRunner(is_mock=args.mock),
+      # Late-bind time.sleep so tests patching run_pipeline.time.sleep intercept waits.
+      limiter=RateLimiter(0.0 if args.mock else 0.2, sleep_fn=lambda s: time.sleep(s)),
       api_script=os.path.join(ws_root, "scripts", "chembl_api.py"),
       out_dir=out_dir,
       sdf_file=os.path.join(out_dir, "structure.sdf"),
